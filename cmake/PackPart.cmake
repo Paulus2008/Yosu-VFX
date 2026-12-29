@@ -1,0 +1,58 @@
+# Packs one part of the installed tree. The packer works on one core only, so the tree is
+# shared out over PARTS archives of about the same size, packed side by side; the installer
+# unpacks all of them into the same folder.
+#   cmake -DSTAGE=<installed tree> -DPART=<1..PARTS> -DPARTS=<n> -DPACKER=<archivegen> -DOUTPUT=<file.7z> -P PackPart.cmake
+file(GLOB _entries RELATIVE "${STAGE}" "${STAGE}/*")
+if(NOT _entries)
+    message(FATAL_ERROR "Nothing to pack in ${STAGE}: delete the folder \"package\" of the build tree and build again")
+endif()
+
+# The largest first, each to the part that has the least so far.
+set(_sized "")
+foreach(_entry IN LISTS _entries)
+    set(_size 0)
+    file(GLOB_RECURSE _files "${STAGE}/${_entry}/*")
+    if(NOT IS_DIRECTORY "${STAGE}/${_entry}")
+        set(_files "${STAGE}/${_entry}")
+    endif()
+    foreach(_file IN LISTS _files)
+        file(SIZE "${_file}" _bytes)
+        math(EXPR _size "${_size} + ${_bytes}")
+    endforeach()
+    list(APPEND _sized "${_size}|${_entry}")
+endforeach()
+list(SORT _sized COMPARE NATURAL ORDER DESCENDING)
+foreach(_part RANGE 1 ${PARTS})
+    set(_load_${_part} 0)
+endforeach()
+set(_mine "")
+foreach(_item IN LISTS _sized)
+    string(REGEX MATCH "^([0-9]+)\\|(.*)$" _ "${_item}")
+    set(_size "${CMAKE_MATCH_1}")
+    set(_entry "${CMAKE_MATCH_2}")
+    set(_least 1)
+    foreach(_part RANGE 1 ${PARTS})
+        if(_load_${_part} LESS _load_${_least})
+            set(_least ${_part})
+        endif()
+    endforeach()
+    math(EXPR _load_${_least} "${_load_${_least}} + ${_size} + 1") # empty folders count too
+    if(_least EQUAL PART)
+        list(APPEND _mine "${_entry}")
+    endif()
+endforeach()
+if(NOT _mine)
+    message(FATAL_ERROR "${PARTS} parts are too many for ${STAGE}")
+endif()
+
+# Under its own name only once it is whole: a build that was broken off leaves no half archive.
+get_filename_component(_folder "${OUTPUT}" DIRECTORY)
+file(MAKE_DIRECTORY "${_folder}/unfinished")
+get_filename_component(_name "${OUTPUT}" NAME)
+file(REMOVE "${OUTPUT}" "${_folder}/unfinished/${_name}")
+execute_process(COMMAND "${PACKER}" "${_folder}/unfinished/${_name}" ${_mine}
+        WORKING_DIRECTORY "${STAGE}" RESULT_VARIABLE _result)
+if(NOT _result EQUAL 0)
+    message(FATAL_ERROR "Packing ${_name} failed: ${_result}")
+endif()
+file(RENAME "${_folder}/unfinished/${_name}" "${OUTPUT}")

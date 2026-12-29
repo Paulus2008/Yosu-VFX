@@ -1,0 +1,11 @@
+diff --git a/src/tbb/dynamic_link.cpp b/src/tbb/dynamic_link.cpp
+--- a/src/tbb/dynamic_link.cpp
++++ b/src/tbb/dynamic_link.cpp
+@@ -558,3 +558,7 @@
+ 
+ #if _WIN32
++// YosuVFX: missing from the MinGW-w64 headers (winbase.h, Windows 10 1607+).
++#ifndef LOAD_LIBRARY_SAFE_CURRENT_DIRS
++#define LOAD_LIBRARY_SAFE_CURRENT_DIRS 0x00002000
++#endif
+     DWORD loading_flags(int) {

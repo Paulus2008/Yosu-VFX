@@ -1,0 +1,377 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_nonuniform_qualifier : require
+#ifdef FX_RAY_QUERY
+#extension GL_EXT_ray_query : require
+#endif
+
+// Samples of a part of the picture (RenderCore/PathTracing/PathRender.h): light followed
+// backwards from the camera over surfaces and through glass. At every surface one light
+// is aimed at and one way on is taken; what both could have found counts once. In smoke it
+// is the same, with the phase of the smoke in place of a surface.
+
+#define FX_PATHS
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#include "Scene3D/scene.glsl"
+#include "Scene3D/brdf.glsl"
+#include "PathTracing/blocks.glsl"
+#include "PathTracing/random.glsl"
+#include "Scene3D/detail.glsl"
+#include "Scene3D/water.glsl"
+#include "PathTracing/surface.glsl"
+#include "PathTracing/crowds.glsl"
+#include "PathTracing/lights.glsl"
+#include "PathTracing/volumes.glsl"
+#include "PathTracing/rays.glsl"
+#include "PathTracing/scatter.glsl"
+#include "PathTracing/caustics.glsl"
+#include "Scene3D/fog.glsl"
+
+const int MostSteps = HasMatter ? 1024 : 96; // surfaces and turns in smoke of a path, those that are only passed with them
+const int MostPasses = 48; // through glass or a surface that is not there
+
+struct Sample {
+    vec4 color;
+    vec3 albedo;
+    vec3 normal;
+    float nearness;
+    vec3 catcher; // light without shadows, with them, how strongly it shows
+};
+
+vec3 limited(vec3 light, bool indirect) {
+    float bright = luminance(light);
+    return indirect && path.limits.x > 0.0 && bright > path.limits.x ? light * (path.limits.x / bright) : light;
+}
+bool isNumber(vec3 v) { return !any(isnan(v)) && !any(isinf(v)); }
+
+// Paths that carry little end by chance.
+bool ends(inout vec3 beta, int events, float most) {
+    float left = max(beta.r, max(beta.g, beta.b));
+    if (events > 2 && left > 0.0) {
+        float stays = clamp(left, 0.05, most);
+        if (random2().x >= stays) {
+            return true;
+        }
+        beta /= stays;
+    }
+    return left <= 0.0;
+}
+
+// What fog on the way sends to where it is seen from, and how much it hides.
+vec3 fogSends(FogWay w, float far, out float hides) {
+    hides = fogHides(w, far);
+    if (hides <= 1e-5) {
+        return vec3(0.0);
+    }
+    vec3 at = w.eye + w.way * fogPlace(w, far, random2().x);
+    vec3 light = camera.ambient.rgb + (camera.counts.x == 0 && path.sky.x == 0 && camera.ambient.w > 0.5 ? 1.0 : 0.0);
+    Aim aim;
+    float total;
+    if (aimAtLight(at, vec3(0.0), aim, total)) {
+        light += aim.light * fogPhase(dot(w.way, aim.way)) * (aim.casts ? reaches(at, aim.way, aim.far) : vec3(1.0));
+    }
+    return light * camera.fog.rgb * hides;
+}
+
+// Of a way of `far` metres through the water of `draw`, that begins `below` metres under its
+// surface: the light that turns there towards the eye, once. It comes in from above through the
+// sea as if that were level, but as far as it is in truth: a crest between the eye and the sun
+// lets it through.
+vec3 waterSends(DrawRecord draw, WaterBody body, float below, vec3 eye, vec3 way, float far) {
+    // Some places are chosen for the body, some for the bubbles under the surface.
+    float deep = max(min(body.lost.r, min(body.lost.g, body.lost.b)), 1e-5);
+    float shallow = deep + bubblesAt(body, below) + abs(way.y) / BubbleDepth;
+    float forBubbles = bubblesAt(body, below) > 0.0 ? 0.5 : 0.0;
+    vec2 pick = random2();
+    float rate = pick.y < forBubbles ? shallow : deep;
+    float t = min(-log(1.0 - pick.x * (1.0 - exp(-rate * far))) / rate, far);
+    float chance = forBubbles * shallow * exp(-shallow * t) / (1.0 - exp(-shallow * far)) + (1.0 - forBubbles) * deep * exp(-deep * t) / (1.0 - exp(-deep * far));
+    vec3 at = eye + way * t;
+    float depth = max(below - way.y * t, 0.0);
+    Aim aim;
+    float total;
+    if (!aimAtLight(at, vec3(0.0), aim, total) || aim.way.y < 0.02) {
+        return vec3(0.0);
+    }
+    vec3 to = -refract(-aim.way, vec3(0.0, 1.0, 0.0), 1.0 / draw.glass.y);
+    Hit hit;
+    if (!seen(at, to, 0.0, 1e30, false, false, hit) || !isWaterDraw(draws[hit.draw])) {
+        return vec3(0.0); // under a hull
+    }
+    vec3 light = aim.light * throughBody(body, hit.t * to.y, 0.0, hit.t) * (1.0 - fresnel(vec3(dielectricOf(draw.glass.y)), aim.way.y)) * (aim.way.y / to.y);
+    if (aim.casts) {
+        waterLets = true;
+        light *= reaches(at + to * hit.t + vec3(0.0, 1e-3 * max(1.0, 0.01 * hit.t), 0.0), aim.way, aim.far);
+        waterLets = false;
+    }
+    return light * (body.scattered + bubblesAt(body, depth)) / (4.0 * Pi) * throughBody(body, below, depth, t) / chance;
+}
+
+// What shadow catchers show: how much of the light of a white, matt surface is missing.
+vec3 caught(Point p) {
+    Aim aim;
+    float total;
+    if (!aimAtLight(p.origin, p.surface.normal, aim, total)) {
+        return vec3(0.0, 0.0, p.opacity);
+    }
+    float light = luminance(aim.light) * max(dot(p.surface.normal, aim.way), 0.0) / Pi;
+    waterLets = true;
+    vec3 open = aim.casts && light > 0.0 ? reaches(beside(p.origin, p.facet), aim.way, aim.far) : vec3(1.0);
+    waterLets = false;
+    return vec3(light, light * dot(open, vec3(1.0 / 3.0)), p.opacity);
+}
+
+Sample follow_(uvec2 pixel, int index) {
+    Sample result = Sample(vec4(0.0), path.background.rgb * path.background.a, vec3(0.0), 0.0, vec3(0.0));
+    startRandom(pixel, uint(index % slice.moments), uint(index / slice.moments));
+    vec2 ndc = (vec2(pixel) + random2()) * camera.size.zw * 2.0 - 1.0;
+    vec3 way = mat3(path.cameraWorld) * vec3(ndc.x * path.lens.x, -ndc.y * path.lens.y, -1.0);
+    vec3 eye = camera.position.xyz + way * path.lens.z;
+    float before = length(way) * path.lens.z; // of the near plane
+    float farthest = length(way) * (path.lens.w - path.lens.z);
+    way = normalize(way);
+
+    vec3 beta = vec3(1.0);
+    float passed = before; // to `eye`, from the camera
+    float level = before * length(way.xz);
+    float clear = 1.0; // what the fog before the first surface leaves
+    float width = before * path.limits.y;
+    float spread = path.limits.y;
+    bool surface = false;    // one was met
+    bool catchers_ = path.counts.w != 0;
+    bool plainly = true;     // through nothing but glass so far
+    bool straight = false;   // through glass since a light was aimed at, which was seen through it
+    int within = int(camera.position.w + 0.5) - 1; // the water it is in, -1: none
+    WaterBody body = within >= 0 ? bodyOf(draws[within], 0.0) : WaterBody(vec3(0.0), 0.0, 0.0);
+    float below = 1e3; // metres under its surface, where the way began
+    int scattered = 0;
+    int turns = 0; // in smoke
+    int passes = 0;
+    Start from = Start(eye, vec3(0.0), 0.0, 0.0);
+    for (int i = 0; i < MostSteps; ++i) {
+        Hit hit;
+        bool found = seen(eye, way, 0.0, farthest, !surface, catchers_ && !surface, hit);
+        float far = found ? hit.t : farthest;
+        int smoke = HasMatter && path.sky.w > 0 ? metSmoke(eye, way, far) : -1;
+        if (HasMatter && path.sky.w > 0) {
+            result.color.rgb += limited(beta * fireAlong(eye, way, far), scattered + turns > 1);
+        }
+        result.color.rgb += limited(beta * glowing(eye, way, far), scattered + turns > 1);
+        if (fogThere() && scattered + turns < 2 && within < 0) { // later nobody sees it
+            float hides;
+            result.color.rgb += limited(beta * fogSends(FogWay(eye, way, passed, level), found || smoke >= 0 ? far : FogEnd, hides), scattered + turns > 0);
+            beta *= 1.0 - hides;
+            clear *= surface ? 1.0 : 1.0 - hides;
+        }
+        if (within >= 0 && scattered + turns < 2 && body.scattered > 0.0) {
+            result.color.rgb += limited(beta * waterSends(draws[within], body, below, eye, way, min(far, 1e5)), scattered + turns > 0);
+        }
+        passed += far;
+        level += far * length(way.xz);
+        if (surface && path.counts.z != 0 && !straight) {
+            result.color.rgb += limited(beta * metLights(from, eye, way, found || smoke >= 0 ? far : 1e30), scattered + turns > 1);
+        }
+        if (smoke >= 0) {
+            vec4 lobes = volumes[smoke].scatter;
+            vec3 at = eye + way * far;
+            // Its colour is what comes out, however often light has turned on its way.
+            beta *= (within >= 0 ? throughBody(body, below, below - way.y * far, far) : vec3(1.0)) * (turns == 0 ? clamp(volumes[smoke].smoke.rgb, 0.0, 1.0) : vec3(clamp(lobes.x, 0.0, 1.0)));
+            width += spread * far;
+            if (!surface) {
+                surface = true;
+                result.color.a = 1.0;
+                result.normal = -way;
+                result.nearness = 1.0 / max(before + far, 1e-6);
+                result.albedo = clamp(volumes[smoke].smoke.rgb, 0.0, 1.0);
+            }
+            farthest = 1e30;
+            lightIn = smoke;
+            Aim aim;
+            float total = 0.0;
+            if (aimAtLight(at, vec3(0.0), aim, total)) {
+                float turn = turnPdf(lobes, dot(way, aim.way));
+                vec3 light = beta * aim.light * turn * (aim.pdf > 0.0 ? aim.pdf / (aim.pdf + turn) : 1.0);
+                result.color.rgb += limited(light * (aim.casts ? reaches(at, aim.way, aim.far) : vec3(1.0)), scattered + turns > 0);
+            }
+            if (camera.counts.x == 0 && path.sky.x == 0 && camera.ambient.w > 0.5) { // headlight
+                vec3 to = camera.position.xyz - at;
+                float away = max(length(to), 1e-6);
+                result.color.rgb += limited(beta * turnPdf(lobes, dot(way, to / away)) * Pi * reaches(at, to / away, away), scattered + turns > 0);
+            }
+            lightIn = -1;
+            float pdf;
+            way = turned(lobes, way, pdf);
+            eye = at;
+            from = Start(at, vec3(0.0), total, pdf);
+            straight = false;
+            plainly = false;
+            ++turns;
+            if (ends(beta, scattered + turns, 1.0)) {
+                break;
+            }
+            continue;
+        }
+        if (!found) {
+            bool sky = path.sky.x != 0;
+            beta *= within >= 0 ? vec3(lessThanEqual(body.lost, vec3(0.0))) : vec3(1.0); // a sea without a ground
+            if (!surface || (plainly && !sky)) {
+                float gone = surface ? clamp(dot(beta, vec3(1.0 / 3.0)), 0.0, 1.0) : clear;
+                result.color.rgb += beta * path.background.rgb * path.background.a;
+                result.color.a = 1.0 - gone * (1.0 - path.background.a);
+                break;
+            }
+            vec3 light = camera.ambient.rgb;
+            if (sky && !straight) {
+                vec2 uv = skyUv(way);
+                float asked = from.pdf > 0.0 && from.total > 0.0 ? skyPdf(uv) * skyChance() / from.total : 0.0;
+                light += path.sky.y == 0 && from.pdf > 0.0 ? vec3(0.0) : skyAt(uv) * (from.pdf > 0.0 ? from.pdf / (from.pdf + asked) : 1.0);
+            }
+            result.color.rgb += limited(beta * light, scattered + turns > 1);
+            break;
+        }
+        width += spread * hit.t;
+        bool asks = false;
+        vec3 toProjector;
+        bool particle = isParticle(hit.draw);
+        Point p = particle ? pointOnParticle(hit, eye, way) : pointOf(hit, eye, way, width, asks, toProjector);
+        Surface s = p.surface;
+        if (p.water && !p.front && within < 0) { // from a body the camera was not known to be in
+            within = int(hit.draw);
+            body = p.body;
+        }
+        if (within >= 0) {
+            beta *= throughBody(body, below, below - way.y * hit.t, hit.t);
+            below = max(below - way.y * hit.t, 0.0);
+        }
+        if (p.shading == ShadingShadowCatcher) {
+            result.catcher = caught(p);
+            catchers_ = false;
+            eye = beside(s.position, -p.facet);
+            farthest -= hit.t;
+            before += surface ? 0.0 : hit.t;
+            continue;
+        }
+        if (asks) { // whether the projector sees the point
+            vec3 side = dot(p.facet, toProjector) >= 0.0 ? p.facet : -p.facet;
+            float away = length(toProjector);
+            if (reaches(beside(s.position, side), toProjector / away, away) == vec3(0.0)) {
+                if (draws[hit.draw].flags.y != AlphaOpaque) {
+                    eye = beside(s.position, -p.facet);
+                    farthest -= hit.t;
+                    before += surface ? 0.0 : hit.t;
+                    if (++passes > MostPasses) {
+                        break;
+                    }
+                    continue;
+                }
+                s.base = max(draws[hit.draw].baseColor.rgb, 0.0);
+                p.surface.base = s.base;
+            }
+        }
+        vec3 sent = s.emission + (p.shading == ShadingUnlit ? s.base : vec3(0.0));
+        if (!surface) {
+            surface = true;
+            farthest = 1e30;
+            result.color.a = 1.0;
+            result.normal = s.normal;
+            result.nearness = 1.0 / max(before + hit.t, 1e-6);
+            result.albedo = p.shading == ShadingUnlit ? sent
+                          : p.transmission > 0.5 ? vec3(1.0)
+                          : clamp(mix(s.base * (1.0 - s.metallic) + dielectricBase(s), s.base, s.metallic), 0.0, 1.0);
+        }
+        if (max(sent.r, max(sent.g, sent.b)) > 0.0) {
+            int row = particle ? -1 : pathDraws[hit.draw].emitter;
+            float weight = 1.0;
+            if (row >= 0 && from.pdf > 0.0) {
+                float asked = from.total > 0.0 ? chanceOf(emitters[row], from.at, from.normal) / from.total * hit.t * hit.t /
+                                                     (max(abs(dot(way, p.facet)), 1e-6) * emitters[row].area) : 0.0;
+                weight = straight ? 0.0 : from.pdf / (from.pdf + asked);
+            }
+            result.color.rgb += limited(beta * sent * weight, scattered + turns > 1);
+        }
+        if (p.shading == ShadingUnlit || scattered > path.counts.x) {
+            break;
+        }
+        Lobes lobes = lobesOf(p);
+        vec3 above = beside(p.transmission > 0.0 ? s.position : p.origin, p.facet);
+        Aim aim;
+        float total = 0.0;
+        bool aims = aimAtLight(p.origin, s.normal, aim, total);
+        if (aims && aim.small >= 0 && path.limits.z > 0.0 && p.transmission <= 0.0) {
+            result.color.rgb += limited(beta * caustic(p, lobes, aim), scattered + turns > 0);
+        }
+        if (aims && dot(aim.way, s.geometric) > 0.0) {
+            float pdf;
+            vec3 light = beta * aim.light * reflectance(p, lobes, aim.way, pdf);
+            light *= aim.pdf > 0.0 ? aim.pdf / (aim.pdf + pdf) : 1.0;
+            if (max(light.r, max(light.g, light.b)) > 0.0) {
+                light *= aim.casts ? reaches(above, aim.way, aim.far) : vec3(1.0);
+                result.color.rgb += limited(light, scattered + turns > 0);
+            }
+        }
+        if (camera.counts.x == 0 && path.sky.x == 0 && camera.ambient.w > 0.5) { // headlight
+            vec3 to = camera.position.xyz - s.position;
+            float away = length(to);
+            vec3 light = beta * reflected(s, to / away) * (1.0 - p.transmission);
+            result.color.rgb += scattered + passes + turns == 0 && !(HasMatter && path.sky.w > 0) ? light : limited(light * reaches(above, to / away, away), scattered + turns > 0);
+        }
+        vec3 weight;
+        float pdf;
+        vec3 on;
+        if (!scatter(p, lobes, on, weight, pdf)) {
+            break;
+        }
+        beta *= weight;
+        if (pdf > 0.0) {
+            from = Start(p.origin, s.normal, total, pdf);
+            straight = false;
+            plainly = false;
+            ++scattered;
+            eye = above;
+            spread = max(spread, min(0.25, 0.1 / sqrt(max(pdf, 1e-3))));
+        } else {
+            straight = !p.water && from.pdf > 0.0 && from.pdf < Certain;
+            if (p.water) { // light is denser in it by the square of the index
+                beta *= p.front ? 1.0 / (p.ior * p.ior) : p.ior * p.ior;
+                within = p.front ? int(hit.draw) : -1;
+                body = p.body;
+                below = 0.0;
+                from.pdf = from.pdf > 0.0 ? Certain : 0.0;
+            }
+            eye = beside(s.position, -p.facet);
+            if (++passes > MostPasses) {
+                break;
+            }
+        }
+        way = on;
+        if (ends(beta, scattered + turns + passes / 4, 0.95)) {
+            break;
+        }
+    }
+    result.albedo = mix(clamp(camera.fog.rgb, 0.0, 1.0), result.albedo, clear);
+    return result;
+}
+
+void main() {
+    ivec2 pixel = slice.first + ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(pixel, slice.first + slice.size))) {
+        return;
+    }
+    int at = pixel.y * int(camera.size.x) + pixel.x;
+    PixelSum sum = slice.sample_ == 0 ? PixelSum(vec4(0.0), vec4(0.0), vec4(0.0)) : sums[at];
+    vec4 catcher = path.counts.w != 0 && slice.sample_ != 0 ? catchers[at] : vec4(0.0);
+    for (int i = 0; i < slice.samples; ++i) {
+        Sample s = follow_(uvec2(pixel), slice.sample_ + i);
+        s.color.rgb = isNumber(s.color.rgb) ? s.color.rgb : vec3(0.0);
+        float bright = luminance(s.color.rgb);
+        sum.color += s.color;
+        sum.albedo += vec4(isNumber(s.albedo) ? s.albedo : vec3(1.0), bright * bright);
+        sum.normal += vec4(isNumber(s.normal) ? s.normal : vec3(0.0), s.nearness);
+        catcher += vec4(isNumber(s.catcher) ? s.catcher : vec3(0.0), s.catcher.z > 0.0 ? 1.0 : 0.0);
+    }
+    sums[at] = sum;
+    if (path.counts.w != 0) {
+        catchers[at] = catcher;
+    }
+}

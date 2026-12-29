@@ -1,0 +1,31 @@
+#usda 1.0
+(
+    defaultPrim = "Root"
+    metersPerUnit = 0.01
+    upAxis = "Z"
+)
+
+# Z-up centimetre stage: a group 100 cm up, a 200 cm quad (with "st") and a
+# camera 500 cm behind it. scene3d_tests: testUsd().
+def Xform "Root"
+{
+    double3 xformOp:translate = (0, 0, 100)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+
+    def Mesh "Quad"
+    {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-100, -100, 0), (100, -100, 0), (100, 100, 0), (-100, 100, 0)]
+        texCoord2f[] primvars:st = [(0, 0), (1, 0), (1, 1), (0, 1)] (
+            interpolation = "vertex"
+        )
+    }
+
+    def Camera "Cam"
+    {
+        float focalLength = 35
+        double3 xformOp:translate = (0, -500, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+}

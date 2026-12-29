@@ -1,0 +1,602 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// A part of a frame of cloth, ropes and soft bodies, one pass after another:
+//
+//   FX_LOAD     what gravity and the air do to each point
+//   FX_PREDICT  where it gets to with that
+//   FX_STRETCH  FX_BEND  FX_CHAIN  FX_ROD  FX_TURN  FX_SOLID   a batch of constraints each
+//   FX_TETHER   no farther from where it hangs than it can be
+//   FX_CELLS    lists of the points by place
+//   FX_PRESS    points that are too near to others
+//   FX_CONTACT  rigid bodies and the ground; what is pinned to a body
+//   FX_FINISH   how fast that was
+//   FX_SETTLE   how the bodies give way to what they felt
+//   FX_MEET     once a frame: where they are, against where they were
+//   FX_AIR      once a frame: how fast a volume flows round each point
+
+#if defined(FX_SETTLE) || defined(FX_MEET)
+layout(local_size_x = 16) in;
+#else
+layout(local_size_x = 128) in;
+#endif
+
+#ifdef FX_AIR
+#include "Volumes/bricks.glsl"
+layout(std430, set = 0, binding = 0) readonly buffer State { vec4 state[]; };
+layout(std430, set = 0, binding = 1) buffer Scratch { vec4 scratch[]; };
+layout(set = 0, binding = 2) uniform sampler3D table;
+layout(set = 0, binding = 3) uniform sampler3D velocityField;
+layout(push_constant) uniform Pass {
+    vec4 origin; // of the grid; voxel
+    ivec4 size;  // points
+    float push;
+} pass;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uint(pass.size.w)) return;
+    vec3 at = (state[i].xyz - pass.origin.xyz) / pass.origin.w;
+    if (any(lessThan(at, vec3(0.0))) || any(greaterThan(at, vec3(pass.size.xyz)))) return;
+    vec3 flow = vec3(mixedIn(table, velocityField, pass.size.xyz, at + vec3(0.5, 0.0, 0.0)).x, mixedIn(table, velocityField, pass.size.xyz, at + vec3(0.0, 0.5, 0.0)).y,
+                     mixedIn(table, velocityField, pass.size.xyz, at + vec3(0.0, 0.0, 0.5)).z);
+    scratch[2u * uint(pass.size.w) + i].xyz += flow * pass.push;
+}
+#else
+#include "Simulation/deform.glsl"
+
+#define EACH(name, many)                    \
+    uint name = gl_GlobalInvocationID.x;    \
+    if (name >= uint(many)) return;
+#define EACH_CONSTRAINT                                  \
+    EACH(row, pass.count)                                \
+    ConstraintRecord c = constraints[uint(pass.first) + row];
+
+#ifdef FX_MEET
+void main() {
+    int body = int(gl_GlobalInvocationID.x);
+    if (body >= pass.range.y) return;
+    BodyRecord b = bodies[body];
+    vec3 from = vec3(0.0);
+    vec3 turned = vec3(0.0);
+    vec3 faster = vec3(0.0);
+    vec3 whirls = vec3(0.0);
+    vec3 force = vec3(0.0);
+    vec3 torque = vec3(0.0);
+    uint known = bodyRow(body, Known);
+    if (ivec3(felt[known], felt[known + 1u], felt[known + 2u]) == b.key.xyz) {
+        from = feltAt(body, Place) - (b.centre.xyz - b.travel.xyz);
+        uint at = bodyRow(body, Place + 3u);
+        vec4 was = vec4(uintBitsToFloat(felt[at]), uintBitsToFloat(felt[at + 1u]), uintBitsToFloat(felt[at + 2u]), uintBitsToFloat(felt[at + 3u]));
+        vec4 way = times(was, conjugate(b.turnBefore));
+        turned = (way.w < 0.0 ? -2.0 : 2.0) * way.xyz;
+        faster = feltAt(body, Place + 7u) * pass.frame - b.travel.xyz;
+        whirls = feltAt(body, Place + 10u) * pass.frame - b.spin.xyz;
+        force = feltAt(body, Force);
+        torque = feltAt(body, Force + 3u);
+    }
+    for (uint k = 0u; k < Known; ++k) {
+        if (k != Touched) felt[bodyRow(body, k)] = 0u;
+    }
+    for (uint k = 0u; k < 3u; ++k) felt[known + k] = uint(b.key[k]);
+    setFelt(body, Start, from);
+    setFelt(body, Start + 3u, turned);
+    setFelt(body, Start + 6u, faster);
+    setFelt(body, Start + 9u, whirls);
+    setFelt(body, Assumed, force);
+    setFelt(body, Assumed + 3u, torque);
+}
+#endif
+
+#ifdef FX_LOAD
+const float HalfAir = 0.6; // of its density, kg / m^3
+void main() {
+    EACH(i, pass.points)
+    PointRecord p = points[i];
+    vec3 at = state[i].xyz;
+    vec3 speed = state[speedRow(i)].xyz;
+    vec3 push = vec3(0.0);
+    if (p.body.w > 0.0) {
+        vec3 air = pass.wind.xyz + scratch[airRow(i)].xyz;
+        if (pass.wind.w > 0.0) air += length(pass.wind.xyz) * pass.wind.w * turbulence(at - pass.wind.xyz * pass.time, 1.0 / pass.gust, pass.time * 0.5, 2);
+        if (pass.range.x >= 0) {
+            vec3 more = fieldValueAt(pass.range.x, FieldPlace(at, speed, vec4(0.0), pass.time));
+            air += isVectorField(pass.range.x) ? more : more * (dot(pass.wind.xyz, pass.wind.xyz) > 0.0 ? normalize(pass.wind.xyz) : vec3(0.0));
+        }
+        for (int f = p.links.y; f < p.links.y + p.links.z; ++f) {
+            vec3 b = state[faces[f].x].xyz - at;
+            vec3 c = state[faces[f].y].xyz - at;
+            vec3 n = cross(b, c);
+            float twice = length(n);
+            if (twice <= 0.0) continue;
+            n /= twice;
+            vec3 wind = air - (speed + state[speedRow(uint(faces[f].x))].xyz + state[speedRow(uint(faces[f].y))].xyz) / 3.0;
+            // Across it all of the pressure, along it little; no more than takes it along.
+            float across = dot(wind, n);
+            float hold = HalfAir * p.body.w * twice / 6.0 * p.rest.w;
+            float strong = hold * abs(across) * 1.2;
+            float weak = hold * length(wind) * 0.02;
+            push += strong * across * n / (1.0 + strong * pass.h) + weak * (wind - across * n) / (1.0 + weak * pass.h);
+        }
+        if (p.area > 0.0 && p.links.z == 0) {
+            vec3 wind = air - speed;
+            float strong = HalfAir * p.body.w * 1.2 * p.area * p.rest.w * length(wind);
+            push += strong * wind / (1.0 + strong * pass.h);
+        }
+    }
+    scratch[shiftRow(i)].xyz = push + pass.gravity.xyz;
+}
+#endif
+
+#ifdef FX_PREDICT
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < pass.rods) {
+        RodRecord rod = rods[i];
+        vec4 turn = state[turnRow(i)];
+        scratch[turnedRow(i)] = turn;
+        int pin = rod.links.x;
+        if (pin >= 0 && pins[pin].kind.x != PinOff) {
+            vec4 to = pins[pin].turnNow;
+            vec4 from = pins[pin].turnBefore;
+            vec4 held = normalize(mix(dot(from, to) < 0.0 ? -from : from, to, pass.ended));
+            turn = times(pins[pin].kind.x == PinBody ? times(offTurn(pins[pin].kind.y - 1), held) : held, rod.turn);
+        } else {
+            vec3 spin = state[spinRow(i)].xyz / (1.0 + rod.body.z * pass.h);
+            turn += 0.5 * pass.h * times(vec4(spin, 0.0), turn);
+        }
+        state[turnRow(i)] = normalize(turn);
+    }
+    if (i >= pass.points) return;
+    PointRecord p = points[i];
+    vec3 at = state[i].xyz;
+    scratch[i] = vec4(at, 0.0);
+    int pin = p.links.x;
+    if (pin >= 0 && pins[pin].kind.x == PinFixed) {
+        vec3 held = heldAt(pins[pin], p.rest.xyz);
+        state[i] = vec4(held, 0.0);
+        scratch[aloneRow(i)] = state[i];
+        state[speedRow(i)] = vec4((held - at) / pass.h, 0.0);
+        return;
+    }
+    vec3 speed = (state[speedRow(i)].xyz + scratch[shiftRow(i)].xyz * pass.h) / (1.0 + p.damping * pass.h);
+    float fast = length(speed);
+    speed *= fast > Fastest ? Fastest / fast : 1.0;
+    // What holds a body has its share of its mass, as that place of it feels.
+    float light = p.rest.w;
+    if (pin >= 0 && pins[pin].kind.x == PinBody) {
+        BodyRecord b = bodies[pins[pin].kind.y - 1];
+        vec3 held = heldAt(pins[pin], p.rest.xyz);
+        vec3 arm = held - centreOf(pins[pin].kind.y - 1);
+        light = b.travel.w * float(pins[pin].kind.z) * (b.centre.w + dot(arm, arm) * (b.inertia[0][0] + b.inertia[1][1] + b.inertia[2][2]) / 3.0);
+        speed = (held - at) / pass.h;
+    }
+    state[i] = vec4(at + speed * pass.h, light);
+    scratch[aloneRow(i)] = state[i];
+    state[speedRow(i)] = vec4(speed, 0.0);
+}
+#endif
+
+#ifdef FX_STRETCH
+void main() {
+    EACH_CONSTRAINT
+    vec4 a = state[c.at.x];
+    vec4 b = state[c.at.y];
+    vec3 way = a.xyz - b.xyz;
+    float along = length(way);
+    if (a.w + b.w <= 0.0 || along < 1e-9) return;
+    way *= (along - c.a.x) / (a.w + b.w + c.a.y / (pass.h * pass.h)) / along;
+    state[c.at.x].xyz = a.xyz - a.w * way;
+    state[c.at.y].xyz = b.xyz + b.w * way;
+}
+#endif
+
+#ifdef FX_BEND
+void main() {
+    EACH_CONSTRAINT
+    vec4 x[4] = vec4[4](state[c.at.x], state[c.at.y], state[c.at.z], state[c.at.w]);
+    vec3 edge = x[3].xyz - x[2].xyz;
+    float along = length(edge);
+    vec3 one = cross(x[0].xyz - x[2].xyz, x[0].xyz - x[3].xyz);
+    vec3 two = cross(x[1].xyz - x[3].xyz, x[1].xyz - x[2].xyz);
+    float oneSquare = dot(one, one);
+    float twoSquare = dot(two, two);
+    if (along < 1e-9 || oneSquare < 1e-24 || twoSquare < 1e-24) return;
+    edge /= along;
+    float fold = atan(dot(cross(one, two), edge), dot(one, two)) - c.a.x;
+    fold -= 6.28318530718 * round(fold / 6.28318530718);
+    one /= oneSquare;
+    two /= twoSquare;
+    vec3 way[4]; // against which it grows (Bridson et al. 2003)
+    way[0] = along * one;
+    way[1] = along * two;
+    way[2] = dot(x[0].xyz - x[3].xyz, edge) * one + dot(x[1].xyz - x[3].xyz, edge) * two;
+    way[3] = -dot(x[0].xyz - x[2].xyz, edge) * one - dot(x[1].xyz - x[2].xyz, edge) * two;
+    float all = c.a.y / (pass.h * pass.h);
+    for (int k = 0; k < 4; ++k) all += x[k].w * dot(way[k], way[k]);
+    if (all <= 0.0) return;
+    for (int k = 0; k < 4; ++k) state[c.at[k]].xyz = x[k].xyz + x[k].w * fold / all * way[k];
+}
+#endif
+
+#ifdef FX_CHAIN
+// All rods of a rope at once: one after another a pull would take as many parts to its other end.
+void main() {
+    EACH_CONSTRAINT
+    float own = c.a.x;
+    float square = pass.h * pass.h;
+    // Its fibres rub (Kelvin-Voigt), implicit as the pull is: without that a load that falls
+    // into a rope bounces off it as off a spring of steel.
+    const float Rubs = 0.01; // seconds
+    float rubs = Rubs / (Rubs + pass.h);
+    float give = own / (c.a.y * square) * (1.0 - rubs);
+    vec4 a = state[c.at.x];
+    vec3 ahead = vec3(0.0); // of the rod before
+    float share = 0.0;
+    float sum = 0.0;
+    for (int r = 0; r < c.at.w; ++r) { // Thomas: a system of three diagonals
+        vec4 b = state[c.at.x + r + 1];
+        vec3 way = b.xyz - a.xyz;
+        float along = length(way);
+        bool torn = state[spinRow(uint(c.at.z + r))].w < 0.0 || along < 1e-9;
+        way = torn ? vec3(0.0) : way / along;
+        float left = -a.w * dot(ahead, way);
+        float middle = torn ? 1.0 : a.w + b.w + give - left * share;
+        vec3 after = r + 1 < c.at.w ? state[c.at.x + r + 2].xyz - b.xyz : vec3(0.0);
+        float next = length(after);
+        bool tornAfter = r + 1 >= c.at.w || state[spinRow(uint(c.at.z + r + 1))].w < 0.0 || next < 1e-9;
+        middle = max(middle, 1e-20);
+        float was = max(length(scratch[c.at.x + r + 1].xyz - scratch[c.at.x + r].xyz) - own, 0.0);
+        share = torn || tornAfter ? 0.0 : -b.w * dot(way, after / next) / middle;
+        sum = torn ? 0.0 : (along - own - rubs * was - left * sum) / middle;
+        scratch[sweptRow(uint(c.at.z + r))] = vec4(share, sum, 0.0, 0.0);
+        ahead = way;
+        a = b;
+    }
+    float pull = 0.0;
+    float most = c.a.z;
+    int tears = -1; // where it is pulled hardest: then the others are free
+    for (int r = c.at.w - 1; r >= 0; --r) {
+        uint rod = uint(c.at.z + r);
+        vec4 swept = scratch[sweptRow(rod)];
+        float felt = state[spinRow(rod)].w;
+        pull = felt < 0.0 ? 0.0 : swept.y - swept.x * pull;
+        // It does not push: a rope gives way to the side.
+        scratch[sweptRow(rod)].z = max(pull, 0.0) / own;
+        if (felt >= 0.0) { // a blow as short as a part tears nothing
+            felt = mix(felt, max(pull / square, 0.0), min(pass.h / 0.005, 1.0));
+            state[spinRow(rod)].w = felt;
+            float load = felt / max(rods[rod].body.w, 1e-6);
+            if (c.a.z > 0.0 && load > most) {
+                most = load;
+                tears = int(rod);
+            }
+        }
+    }
+    // The pull acts along where the rods will be, not where they are: what is light and pulled
+    // hard would else swing up sideways. Again three diagonals, for the way of each point.
+    float before = 0.0;
+    vec3 behind = vec3(0.0);
+    vec4 last = vec4(0.0);
+    a = state[c.at.x];
+    for (int r = 0; r <= c.at.w; ++r) {
+        float next = r < c.at.w ? scratch[sweptRow(uint(c.at.z + r))].z : 0.0;
+        vec4 b = r < c.at.w ? state[c.at.x + r + 1] : a;
+        vec3 front = b.xyz - a.xyz;
+        float middle = 1.0 + a.w * (before + next + before * last.w);
+        last = vec4(a.w * (next * front - before * behind + before * last.xyz), -a.w * next) / middle;
+        scratch[shiftRow(uint(c.at.x + r))] = last;
+        before = next;
+        behind = front;
+        a = b;
+    }
+    vec3 goes = vec3(0.0);
+    for (int r = c.at.w; r >= 0; --r) {
+        last = scratch[shiftRow(uint(c.at.x + r))];
+        goes = last.xyz - last.w * goes;
+        state[c.at.x + r].xyz += goes;
+    }
+    if (tears >= 0) {
+        for (int r = 0; r < c.at.w; ++r) state[spinRow(uint(c.at.z + r))].w = min(state[spinRow(uint(c.at.z + r))].w, 0.0);
+        state[spinRow(uint(tears))].w = -1.0;
+    }
+}
+#endif
+
+#ifdef FX_ROD
+// A rod points from one of its points to the other (Kugelstadt and Schoemer 2016).
+void main() {
+    EACH_CONSTRAINT
+    vec4 a = state[c.at.x];
+    vec4 b = state[c.at.y];
+    uint rod = uint(c.at.z);
+    vec4 q = state[turnRow(rod)];
+    if (state[spinRow(rod)].w < 0.0) return;
+    int pin = rods[rod].links.x;
+    float light = pin >= 0 && pins[pin].kind.x != PinOff ? 0.0 : rods[rod].body.x;
+    float own = c.a.x;
+    vec3 ahead = vec3(2.0 * (q.x * q.z + q.w * q.y), 2.0 * (q.y * q.z - q.w * q.x), q.w * q.w - q.x * q.x - q.y * q.y + q.z * q.z);
+    float square = pass.h * pass.h;
+    vec3 off = ((b.xyz - a.xyz) / own - ahead) / ((a.w + b.w) / own + 4.0 * light * own + 1.0 / (c.a.y * square));
+    state[c.at.x].xyz = a.xyz + a.w * off;
+    state[c.at.y].xyz = b.xyz - b.w * off;
+    q += 2.0 * light * own * times(vec4(off, 0.0), vec4(-q.y, q.x, -q.w, q.z));
+    state[turnRow(rod)] = normalize(q);
+}
+#endif
+
+#ifdef FX_TURN
+void main() {
+    EACH_CONSTRAINT
+    uint one = uint(c.at.x);
+    uint two = uint(c.at.y);
+    if (state[spinRow(one)].w < 0.0 || state[spinRow(two)].w < 0.0) return;
+    int pinOne = rods[one].links.x;
+    int pinTwo = rods[two].links.x;
+    float a = pinOne >= 0 && pins[pinOne].kind.x != PinOff ? 0.0 : rods[one].body.x;
+    float b = pinTwo >= 0 && pins[pinTwo].kind.x != PinOff ? 0.0 : rods[two].body.x;
+    if (a + b <= 0.0) return;
+    vec4 q = state[turnRow(one)];
+    vec4 r = state[turnRow(two)];
+    vec4 bent = times(conjugate(q), r);
+    if (bent.w < 0.0) bent = -bent;
+    vec3 stiff = vec3(c.a.y, c.a.y, c.a.z);
+    vec3 off = bent.xyz * stiff / (stiff * (a + b) + c.a.x / (4.0 * pass.h * pass.h));
+    float side = dot(q, r) < 0.0 ? -1.0 : 1.0;
+    state[turnRow(one)] = normalize(q + a * side * times(r, vec4(off, 0.0)));
+    state[turnRow(two)] = normalize(r - b * side * times(q, vec4(off, 0.0)));
+}
+#endif
+
+#ifdef FX_SOLID
+// Stable Neo-Hookean (Smith et al. 2018) as two constraints (Macklin and Mueller 2021): what
+// keeps its shape and what keeps its volume, both at once: at rest each pushes against the other.
+void main() {
+    EACH_CONSTRAINT
+    vec4 x[4] = vec4[4](state[c.at.x], state[c.at.y], state[c.at.z], state[c.at.w]);
+    mat3 back = mat3(c.a.xyz, c.b.xyz, c.c.xyz);
+    float volume = c.a.w;
+    float shear = c.b.w;
+    float bulk = c.c.w;
+    mat3 f = mat3(x[1].xyz - x[0].xyz, x[2].xyz - x[0].xyz, x[3].xyz - x[0].xyz) * back;
+    float large = max(dot(f[0], f[0]) + dot(f[1], f[1]) + dot(f[2], f[2]), 1e-3);
+    float size = sqrt(large - log(large + 1.0));
+    mat3 one = f * (large / ((large + 1.0) * size)) * transpose(back);
+    mat3 two = mat3(cross(f[1], f[2]), cross(f[2], f[0]), cross(f[0], f[1])) * transpose(back);
+    vec3 first = -(one[0] + one[1] + one[2]);
+    vec3 second = -(two[0] + two[1] + two[2]);
+    float square = pass.h * pass.h;
+    float aa = 1.0 / (shear * volume * square) + x[0].w * dot(first, first);
+    float bb = 1.0 / (bulk * volume * square) + x[0].w * dot(second, second);
+    float ab = x[0].w * dot(first, second);
+    for (int k = 0; k < 3; ++k) {
+        aa += x[k + 1].w * dot(one[k], one[k]);
+        bb += x[k + 1].w * dot(two[k], two[k]);
+        ab += x[k + 1].w * dot(one[k], two[k]);
+    }
+    float swells = determinant(f) - 1.0 - 0.75 * shear / bulk;
+    float det = aa * bb - ab * ab;
+    if (det <= 0.0) return;
+    float s = (ab * swells - bb * size) / det;
+    float t = (ab * size - aa * swells) / det;
+    state[c.at.x].xyz = x[0].xyz + x[0].w * (s * first + t * second);
+    for (int k = 0; k < 3; ++k) state[c.at[k + 1]].xyz = x[k + 1].xyz + x[k + 1].w * (s * one[k] + t * two[k]);
+}
+#endif
+
+#ifdef FX_TETHER
+void main() {
+    EACH(i, pass.points)
+    int anchor = points[i].anchor;
+    if (anchor < 0 || state[anchor].w > 0.0 || state[i].w <= 0.0) return; // it was let go
+    vec3 way = state[i].xyz - state[anchor].xyz;
+    float most = points[i].body.z;
+    float far = length(way);
+    float w = state[i].w;
+    if (far > most) state[i].xyz -= way * ((1.0 - most / far) * w / (w + points[i].area / (pass.h * pass.h)));
+}
+#endif
+
+#ifdef FX_CELLS
+void main() {
+    EACH(i, pass.points)
+    if (points[i].body.y <= 0.0) return;
+    cells[pass.buckets + i] = atomicExchange(cells[cellOf(ivec3(floor(state[i].xyz / pass.gravity.w)))], i + 1u);
+}
+#endif
+
+#ifdef FX_PRESS
+// The lists have no order: whole numbers add up to the same all the same.
+void main() {
+    EACH(i, pass.points)
+    PointRecord p = points[i];
+    scratch[shiftRow(i)] = vec4(0.0);
+    vec4 at = state[i];
+    if (p.body.y <= 0.0 || at.w <= 0.0) return;
+    const float Unit = 16777216.0; // of the radius
+    ivec3 cell = ivec3(floor(at.xyz / pass.gravity.w));
+    vec3 moved = at.xyz - scratch[i].xyz;
+    ivec3 sum = ivec3(0);
+    int near_ = 0;
+    for (int k = 0; k < 27; ++k) {
+        ivec3 there = cell + ivec3(k % 3, k / 3 % 3, k / 9) - 1;
+        for (uint j = cells[cellOf(there)]; j != 0u && near_ < 64; j = cells[pass.buckets + j - 1u]) {
+            uint o = j - 1u;
+            vec4 other = state[o];
+            if (o == i || ivec3(floor(other.xyz / pass.gravity.w)) != there) continue;
+            float least = p.body.y + points[o].body.y;
+            vec3 way = at.xyz - other.xyz;
+            float far = length(way);
+            if (far >= least || far < 1e-9) continue;
+            if (points[o].links.w == p.links.w) {
+                least = min(least, distance(points[o].rest.xyz, p.rest.xyz) * 0.95);
+                if (far >= least) continue;
+            }
+            way /= far;
+            float deep = least - far;
+            vec3 slips = moved - (other.xyz - scratch[o].xyz);
+            slips -= dot(slips, way) * way;
+            float slip = length(slips);
+            vec3 back = way * deep - (slip > 0.0 ? slips * min(sqrt(p.friction * points[o].friction) * deep / slip, 1.0) : vec3(0.0));
+            sum += ivec3(round(back * (at.w / (at.w + other.w)) / p.body.y * Unit / 8.0));
+            ++near_;
+        }
+    }
+    if (near_ > 0) scratch[shiftRow(i)].xyz = vec3(sum) * (8.0 / Unit * p.body.y / max(float(near_) * 0.6, 1.0));
+}
+#endif
+
+#ifdef FX_CONTACT
+void feel(uint at, vec3 v, float unit) {
+    ivec3 whole = ivec3(round(clamp(v * unit, vec3(-1.0e9), vec3(1.0e9))));
+    for (uint k = 0u; k < 3u; ++k) {
+        if (whole[k] != 0) atomicAdd(felt[at + k], uint(whole[k]));
+    }
+}
+// `lost`: momentum the body gets.
+void press(int body, vec3 where, vec3 lost) {
+    feel(bodyRow(body, Blow), lost, pass.unit);
+    feel(bodyRow(body, Blow + 3u), cross(where - centreOf(body), lost), pass.unit * 0.125);
+}
+void main() {
+    EACH(i, pass.points)
+    PointRecord p = points[i];
+    vec4 at = state[i];
+    if (at.w <= 0.0) return;
+    vec3 x = at.xyz + (pass.gravity.w > 0.0 ? scratch[shiftRow(i)].xyz : vec3(0.0));
+    int pin = p.links.x;
+    if (pin >= 0 && pins[pin].kind.x == PinBody) {
+        vec3 to = heldAt(pins[pin], p.rest.xyz);
+        press(pins[pin].kind.y - 1, to, (x - to) / (at.w * pass.h));
+        state[i].xyz = to;
+        return;
+    }
+    if (p.body.y > 0.0) {
+        for (int turn = 0; turn < 2; ++turn) { // a corner has two sides
+            // What a point got through on its way counts as well, seen from the body.
+            vec3 speed = vec3(0.0);
+            vec3 aside = vec3(0.0);
+            int which = -1;
+            float far = p.body.x;
+            for (int k = pass.range.z; k < pass.range.z + pass.range.w; ++k) {
+                // Beside where it hangs on a body it always is nearer than it may be: pushed off, it would drive that body.
+                if (pin < -1 && pins[-2 - pin].kind.x == PinBody && colliders[k].kind.y == pins[-2 - pin].kind.y) continue;
+                vec3 off = vec3(0.0);
+                vec3 goes = vec3(0.0);
+                if (colliders[k].kind.x != ColliderFloor) {
+                    vec3 leaves;
+                    off = offOf(colliders[k].kind.y - 1, x, leaves);
+                    goes = motionOf(colliders[k], (colliders[k].inverse * vec4(x - off, 1.0)).xyz, pass.frame) + leaves;
+                }
+                vec3 local;
+                float d = colliderDistance(colliders[k], x - off, far, local);
+                vec3 middle = 0.5 * (x + scratch[i].xyz + goes * pass.h) - off;
+                if (distance(middle, x - off) > 0.25 * p.body.x) d = min(d, colliderDistance(colliders[k], middle, far, local));
+                if (d < far) {
+                    far = d;
+                    which = k;
+                    speed = goes;
+                    aside = off;
+                }
+            }
+            if (which < 0) break;
+            // Against the plane it was in front of: out where it came from.
+            ColliderRecord collider = colliders[which];
+            float rub = collider.surface.y;
+            vec3 from = scratch[i].xyz + speed * pass.h - aside;
+            float e = collider.kind.x == ColliderFloor ? 1e-3 : 0.5 * fields[collider.kind.z].origin.w * scaleOf(collider.world);
+            vec3 n = vec3(0.0);
+            vec3 local;
+            for (int k = 0; k < 4; ++k) {
+                vec3 way = vec3((k == 0 || k == 3) ? 1.0 : -1.0, (k == 1 || k == 3) ? 1.0 : -1.0, (k == 2 || k == 3) ? 1.0 : -1.0);
+                n += way * colliderDistance(collider, from + way * e, 1e9, local);
+            }
+            n = dot(n, n) > 0.0 ? normalize(n) : vec3(0.0, 1.0, 0.0);
+            vec3 slips = x - scratch[i].xyz - speed * pass.h;
+            float deep = p.body.x - colliderDistance(collider, from, 1e9, local) - dot(slips, n);
+            if (deep <= 0.0) break;
+            // What came in now is held up; what others left over of before is pushed out softly, and
+            // what is deeper than they could leave was inside from the start: out without a push.
+            float now = min(deep, max(-dot(slips, n), 0.0));
+            float fair = now + 0.2 * min(deep - now, 0.5 * p.body.x);
+            float free = max(deep - now - 0.5 * p.body.x, 0.0);
+            // All that touch a light body push it at once: each only by its share.
+            float share = 1.0;
+            int body = collider.kind.y - 1;
+            if (body >= 0) {
+                BodyRecord b = bodies[body];
+                vec3 lever = cross(x - centreOf(body), n);
+                atomicAdd(felt[bodyRow(body, Touching)], uint(MassUnit / (at.w * pass.mass)));
+                share = 1.0 / (1.0 + b.travel.w * (b.centre.w + dot(lever, b.inertia * lever)) * uintBitsToFloat(felt[bodyRow(body, Touched)]));
+            }
+            scratch[i].xyz += n * free;
+            scratch[aloneRow(i)].xyz += n * free;
+            slips -= dot(slips, n) * n;
+            float slip = length(slips);
+            vec3 back = share * (n * fair - (slip > 0.0 ? slips * min(rub * p.friction * fair / slip, 1.0) : vec3(0.0)));
+            x += n * free + back;
+            if (body >= 0) press(body, x, -back / (at.w * pass.h));
+        }
+    }
+    state[i].xyz = x;
+}
+#endif
+
+#ifdef FX_FINISH
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i < pass.rods) {
+        vec4 way = times(state[turnRow(i)], conjugate(scratch[turnedRow(i)]));
+        state[spinRow(i)].xyz = (way.w < 0.0 ? -2.0 : 2.0) * way.xyz / pass.h;
+    }
+    if (i < pass.points) {
+        // Only what the others changed: places are too coarse to tell a speed by.
+        state[speedRow(i)].xyz += (state[i].xyz - scratch[aloneRow(i)].xyz) / pass.h;
+    }
+}
+#endif
+
+#ifdef FX_SETTLE
+void main() {
+    int body = int(gl_GlobalInvocationID.x);
+    if (body >= pass.range.y) return;
+    BodyRecord b = bodies[body];
+    uint blow = bodyRow(body, Blow);
+    float touching = float(felt[bodyRow(body, Touching)]) / MassUnit * pass.mass;
+    float touched = uintBitsToFloat(felt[bodyRow(body, Touched)]);
+    float strong = b.travel.w / pass.unit;
+    // More touch it than those who shared it knew of.
+    if (touching > touched) strong *= (1.0 + b.centre.w * touched) / (1.0 + b.centre.w * touching);
+    vec3 lost = vec3(int(felt[blow]), int(felt[blow + 1u]), int(felt[blow + 2u])) * strong;
+    vec3 wrung = vec3(int(felt[blow + 3u]), int(felt[blow + 4u]), int(felt[blow + 5u])) * (strong * 8.0);
+    for (uint k = 0u; k <= Touching; ++k) felt[blow + k] = 0u;
+    felt[bodyRow(body, Touched)] = floatBitsToUint(touching);
+    vec3 speed = feltAt(body, Off + 3u) + b.centre.w * (lost - feltAt(body, Assumed) * pass.h);
+    vec3 spin = feltAt(body, Off + 9u) + b.inertia * (wrung - feltAt(body, Assumed + 3u) * pass.h);
+    // Turns are worked out as small ones and RigidWorld hears of them once a frame: what is pulled
+    // at gets no faster than that bears. The rest is lost, never won.
+    const float Turns = 1.0; // a frame
+    vec3 own = b.spin.xyz / pass.frame;
+    float fast = length(own + spin);
+    float most = max(Turns / pass.frame, length(own));
+    if (fast > most) {
+        vec3 less = (own + spin) * (most / fast - 1.0);
+        spin += less;
+        wrung += inverse(b.inertia) * less;
+    }
+    setFelt(body, Force, feltAt(body, Force) + lost / pass.frame);
+    setFelt(body, Force + 3u, feltAt(body, Force + 3u) + wrung / pass.frame);
+    vec3 off = feltAt(body, Off) + speed * pass.h;
+    vec3 turned = feltAt(body, Off + 6u) + spin * pass.h;
+    setFelt(body, Off, off);
+    setFelt(body, Off + 3u, speed);
+    setFelt(body, Off + 6u, turned);
+    setFelt(body, Off + 9u, spin);
+    setFelt(body, Place, b.centre.xyz + off);
+    setFelt(body, Place + 7u, b.travel.xyz / pass.frame + speed);
+    setFelt(body, Place + 10u, b.spin.xyz / pass.frame + spin);
+    vec4 turn = normalize(times(vec4(0.5 * turned, 1.0), b.turnNow));
+    for (uint k = 0u; k < 4u; ++k) felt[bodyRow(body, Place + 3u + k)] = floatBitsToUint(turn[k]);
+}
+#endif
+#endif

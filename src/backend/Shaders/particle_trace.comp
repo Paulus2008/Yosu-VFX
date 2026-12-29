@@ -1,0 +1,54 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Splats as paths meet them (RenderCore/Simulation/SimulationMatter.h): each with its look
+// worked out (PathTracing/crowds.glsl), and the box round it for as long as the shutter is
+// open. All in the space of the simulation. The spheres lie at the start of the list and the
+// discs at its end; here they follow each other. What is not seen gets a box nobody meets.
+
+layout(local_size_x = 256) in;
+
+#include "Scene3D/splats.glsl"
+
+layout(std430, set = 0, binding = 0) readonly buffer Looks { ParticleLook looks[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Splats { Splat splats[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Counters { uint counters[]; }; // spheres, discs
+layout(std430, set = 0, binding = 3) writeonly buffer Traced { uint traced[]; };
+layout(std430, set = 0, binding = 4) writeonly buffer Boxes { float boxes[]; };
+#include "Scene3D/looks.glsl"
+
+layout(push_constant) uniform Pass {
+    uint capacity;
+    float first; // seconds since the step, when the shutter opens
+    float last;
+    float wider; // of the box, where the world stretches the simulation
+} pass;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= min(counters[0] + counters[1], pass.capacity)) {
+        return;
+    }
+    vec3 low = vec3(uintBitsToFloat(0x7FC00000u));
+    vec3 high = low;
+    Splat splat = splats[i < counters[0] ? i : pass.capacity - counters[1] + (i - counters[0])];
+    Shown s = shownOf(splat);
+    if (s.radius > 0.0 && s.color.a > 0.0) {
+        vec3 v = splat.velocity.xyz;
+        float reach = (s.radius + (s.kind == LookSolid ? 0.0 : 0.5 * length(v) * s.streak)) * pass.wider * 1.0001;
+        vec3 from = splat.position.xyz + v * pass.first;
+        vec3 to = splat.position.xyz + v * pass.last;
+        low = min(from, to) - reach;
+        high = max(from, to) + reach;
+        uint row[12] = uint[](floatBitsToUint(splat.position.x), floatBitsToUint(splat.position.y), floatBitsToUint(splat.position.z), floatBitsToUint(s.radius),
+                              floatBitsToUint(v.x), floatBitsToUint(v.y), floatBitsToUint(v.z), floatBitsToUint(s.angle), packHalf2x16(min(s.color.rg, 65000.0)),
+                              packHalf2x16(min(s.color.ba, 65000.0)), packHalf2x16(vec2(s.streak, s.elongation)), uint(s.kind) | (uint(clamp(s.own, 0.0, 1.0) * 65535.0) << 8));
+        for (uint w = 0u; w < 12u; ++w) {
+            traced[i * 12u + w] = row[w];
+        }
+    }
+    for (int a = 0; a < 3; ++a) {
+        boxes[i * 6u + a] = low[a];
+        boxes[i * 6u + 3u + a] = high[a];
+    }
+}

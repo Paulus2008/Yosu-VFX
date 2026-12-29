@@ -1,0 +1,9 @@
+<!DOCTYPE RCC>
+<RCC version="1.0">
+    <!-- GLSL source of the export shader: the OpenColorIO colour stages are
+         inserted into it and compiled at run time (VulkanExportRenderer). -->
+    <qresource prefix="/shaders">
+        <file alias="video_export.comp">../src/backend/Shaders/video_export.comp</file>
+        <file alias="transfer.glsl">../src/backend/Shaders/Signal/transfer.glsl</file>
+    </qresource>
+</RCC>

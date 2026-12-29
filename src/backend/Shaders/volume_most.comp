@@ -1,0 +1,48 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// The most density and flame a ray may find within each brick of a volume, also between
+// its cells and those of the next: so paths look only where there may be something
+// (PathTracing/volumes.glsl).
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in; // bricks
+
+#include "Volumes/bricks.glsl"
+
+layout(set = 0, binding = 0) uniform sampler3D table;
+layout(set = 0, binding = 1) uniform sampler3D field;
+layout(set = 0, binding = 2) uniform sampler3D velocityTable;
+layout(set = 0, binding = 3) uniform sampler3D velocityField;
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image3D most;
+
+layout(push_constant) uniform Pass {
+    ivec4 size;  // cells
+    vec4 moved;  // PathVolume::moved
+} pass;
+
+void main() {
+    ivec3 brick = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(brick * Brick, pass.size.xyz))) {
+        return;
+    }
+    ivec3 first = brick * Brick;
+    vec4 all = vec4(0.0);
+    if (isSeen(table, first) || pass.moved.w > 0.0) {
+        for (int z = -1; z <= Brick; ++z) {
+            for (int y = -1; y <= Brick; ++y) {
+                for (int x = -1; x <= Brick; ++x) {
+                    ivec3 p = first + ivec3(x, y, z);
+                    if (pass.moved.w <= 0.0) {
+                        all = max(all, cellIn(table, field, pass.size.xyz, p));
+                    } else {
+                        vec3 at = vec3(p) + 0.5;
+                        at -= mixedIn(velocityTable, velocityField, textureSize(velocityTable, 0) * Brick, at * vec3(textureSize(velocityTable, 0) * Brick) / vec3(pass.size.xyz)).xyz * pass.moved.xyz;
+                        all = max(all, mixedIn(table, field, pass.size.xyz, at));
+                    }
+                }
+            }
+        }
+    }
+    all *= pass.moved.w > 0.0 ? 1.1 : 1.002; // the way between the places looked at; rounding
+    imageStore(most, brick, vec4(all.x, all.w, 0.0, 0.0));
+}

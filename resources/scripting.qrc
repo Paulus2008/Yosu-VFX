@@ -1,0 +1,6 @@
+<RCC>
+  <!-- The Python side of the scripts (App/Scripting/ScriptRunner). -->
+  <qresource prefix="/scripting">
+    <file alias="yosu.py">scripting/yosu.py</file>
+  </qresource>
+</RCC>

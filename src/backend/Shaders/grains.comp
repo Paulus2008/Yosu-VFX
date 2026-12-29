@@ -1,0 +1,429 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Sand and snow (Simulation/grains.glsl), pass by pass:
+//
+//   FX_ARGUMENTS  how many workgroups the grains take
+//   FX_MARK       blocks a grain may reach in the parts to come
+//   FX_LIST       each gets a place
+//   FX_SOLID      what the colliders do at each node, for these parts
+//   FX_CLEAR      nothing lies on the grid
+//   FX_MASK       how many grains a cell has, and which eighths of it
+//   FX_EMIT       new ones where there is none
+//   FX_SCATTER    grains to the grid, with the stress they are under
+//   FX_GRID       gravity and forces; what walls and colliders let go on
+//   FX_GATHER     back to the grains; what they do not bear, they give way to
+//   FX_SETTLE     what the bodies felt, whole numbers no longer
+//   FX_PUBLISH    as the particles that are seen
+
+#if defined(FX_ARGUMENTS)
+layout(local_size_x = 1) in;
+#elif defined(FX_SETTLE)
+layout(local_size_x = 16) in;
+#elif defined(FX_SOLID) || defined(FX_CLEAR) || defined(FX_GRID)
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
+#elif defined(FX_EMIT)
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+#else
+layout(local_size_x = 256) in;
+#endif
+
+#include "Simulation/grains.glsl"
+
+#define EACH_NODE                                                      \
+    ivec3 p;                                                           \
+    int node;                                                          \
+    if (!listedNode(gl_WorkGroupID, gl_LocalInvocationID, p, node)) {  \
+        return;                                                        \
+    }
+#define EACH_GRAIN                                                     \
+    uint i;                                                            \
+    if (!listedGrain(gl_WorkGroupID, gl_LocalInvocationID.x, i)) {     \
+        return;                                                        \
+    }                                                                  \
+    vec3 at = grainThree(i, StreamPlace);                              \
+    if (at.x <= Gone * 0.5) {                                          \
+        return;                                                        \
+    }
+
+#ifdef FX_ARGUMENTS
+void main() {
+    head[GrainCount] = min(head[GrainCount], uint(pass.size.w));
+    uint groups = (head[GrainCount] + 255u) / 256u;
+    head[GrainArguments] = min(groups, 256u);
+    head[GrainArguments + 1] = (groups + 255u) / 256u;
+    head[GrainArguments + 2] = 1u;
+    if (pass.number == 1) { // before FX_LIST
+        head[BlockCount] = 0u;
+        return;
+    }
+    if (head[BlockCount] > pass.places) {
+        head[Lost] += head[BlockCount] - pass.places;
+        head[BlockCount] = pass.places;
+    }
+    head[BlockArguments] = min(head[BlockCount], 256u);
+    head[BlockArguments + 1] = (head[BlockCount] + 255u) / 256u;
+    head[BlockArguments + 2] = 1u;
+}
+#endif
+
+#ifdef FX_MARK
+void main() {
+    EACH_GRAIN
+    ivec3 low = max(lowestNode(at) - 2, ivec3(0)) >> 3;
+    ivec3 high = min(lowestNode(at) + 4, pass.size.xyz - 1) >> 3;
+    for (int k = 0; k < 8; ++k) {
+        int b = blockAt(mix(low, high, notEqual(ivec3(k & 1, k & 2, k & 4), ivec3(0))));
+        if (blocks[b] == 0u) atomicOr(blocks[b], 1u);
+    }
+}
+#endif
+
+#ifdef FX_LIST
+void main() {
+    uint b = gl_WorkGroupID.y * 256u * gl_NumWorkGroups.x + gl_GlobalInvocationID.x;
+    if (b >= uint(blockTotal()) || blocks[b] == 0u) {
+        return;
+    }
+    uint place = atomicAdd(head[BlockCount], 1u);
+    blocks[b] = place < pass.places ? place + 1u : 0u;
+    if (place < pass.places) blocks[blockTotal() + int(place)] = b;
+}
+#endif
+
+#ifdef FX_SOLID
+// Whose a node is: 0 nobody's, n within the collider, -n no more than Shell from body n - 1.
+const float Shell = 4.0;
+void main() {
+    EACH_NODE
+    solid[node * 2] = vec4(0.0);
+    solid[node * 2 + 1] = vec4(0.0);
+    vec3 world = worldOf(vec3(p));
+    vec3 velocity;
+    float friction;
+    int which;
+    float d = nearestCollider(world, velocity, friction, which) / pass.origin.w;
+    if (which < 0 || d > Shell || (d > 0.0 && colliders[which].kind.y == 0)) {
+        return;
+    }
+    const float H = 0.5 * pass.origin.w;
+    vec3 n;
+    for (int axis = 0; axis < 3; ++axis) {
+        vec3 off = vec3(0.0);
+        off[axis] = H;
+        vec3 v_;
+        float f_;
+        n[axis] = nearestCollider(world + off, v_, f_) - nearestCollider(world - off, v_, f_);
+    }
+    solid[node * 2] = vec4(dot(n, n) > 1e-20 ? normalize(n) : vec3(0.0, 1.0, 0.0), friction);
+    solid[node * 2 + 1] = vec4(velocity, float(d <= 0.0 ? which + 1 : -which - 1));
+}
+#endif
+
+#ifdef FX_CLEAR
+void main() {
+    EACH_NODE
+    nodes[node] = ivec4(0);
+}
+#endif
+
+#ifdef FX_MASK
+void main() {
+    EACH_GRAIN
+    ivec3 half_ = ivec3(floor(at * 2.0));
+    int node = nodeAt(half_ >> 1);
+    if (node < 0) return;
+    atomicAdd(nodes[node].y, 1);
+    atomicOr(nodes[node].x, 1 << ((half_.x & 1) + 2 * (half_.y & 1) + 4 * (half_.z & 1)));
+}
+#endif
+
+#ifdef FX_EMIT
+// a: the emitter, the lowest cell (3)
+void main() {
+    ivec3 p = ivec3(pass.a[1], pass.a[2], pass.a[3]) + ivec3(gl_GlobalInvocationID);
+    if (any(lessThan(p, ivec3(Rim))) || any(greaterThanEqual(vec3(p) + 0.5, vec3(upperWall(0), upperWall(1), upperWall(2))))) {
+        return;
+    }
+    EmitterRecord e = emitters[int(pass.a[0])];
+    vec3 local;
+    if (shapeDistance(e, vec3(p) + 0.5, local) > 1.0) {
+        return;
+    }
+    int node = nodeAt(p);
+    int taken = node >= 0 ? nodes[node].x : 0;
+    int there = node >= 0 ? nodes[node].y : 0;
+    uint cell = uint(p.x + pass.size.x * (p.y + pass.size.y * p.z));
+    vec3 spots[8];
+    int fits = 0; // bits: where the source has a place
+    for (int k = 0; k < 8; ++k) {
+        uint draw = uint(k) * 3u;
+        vec3 jitter = vec3(randomOf(uint(pass.number), cell, draw), randomOf(uint(pass.number), cell, draw + 1u), randomOf(uint(pass.number), cell, draw + 2u)) - 0.5;
+        spots[k] = vec3(p) + (vec3(k & 1, (k >> 1) & 1, k >> 2) + 0.5 + 0.4 * jitter) * 0.5;
+        vec3 v_;
+        float f_;
+        if (shapeDistance(e, spots[k], local) <= 0.0 && (pass.range.w == 0 || nearestCollider(worldOf(spots[k]), v_, f_) >= 0.0)) fits |= 1 << k;
+    }
+    for (int k = 0; k < 8 && there < bitCount(fits); ++k) {
+        if ((fits & ~taken & (1 << k)) == 0) {
+            continue;
+        }
+        ++there;
+        vec3 at = spots[k];
+        shapeDistance(e, at, local);
+        uint i = atomicAdd(head[GrainCount], 1u);
+        if (i >= uint(pass.size.w)) { // no more than Most Particles
+            return;
+        }
+        putThree(i, StreamPlace, at);
+        putThree(i, StreamSpeed, shapeSpeed(e, local));
+        for (uint stream = StreamChange; stream <= StreamPast; ++stream) {
+            grains[grainWord(i, stream)] = 0.0;
+        }
+        grains[grainWord(i, StreamSeed)] = uintBitsToFloat(scramble(cell * 8u + uint(k) + scramble(uint(pass.number))) & 0xFFFFu); // no NaN: some GPUs change its bits
+    }
+}
+#endif
+
+#if defined(FX_SCATTER) || defined(FX_GATHER)
+mat3 symmetric(uint i) {
+    vec3 a = grainThree(i, StreamStrain);
+    vec3 b = grainThree(i, StreamStrain + 3u);
+    return mat3(a.x, b.x, b.y, b.x, a.y, b.z, b.y, b.z, a.z);
+}
+// The values and axes of a symmetric matrix (Jacobi).
+void axesOf(mat3 m, out vec3 values, out mat3 axes) {
+    axes = mat3(1.0);
+    for (int sweep = 0; sweep < 5; ++sweep) {
+        for (int k = 0; k < 3; ++k) {
+            int a = k == 2 ? 1 : 0;
+            int b = k == 0 ? 1 : 2;
+            float off = m[a][b];
+            if (abs(off) < 1e-12) continue;
+            float theta = (m[b][b] - m[a][a]) / (2.0 * off);
+            float t = (theta >= 0.0 ? 1.0 : -1.0) / (abs(theta) + sqrt(theta * theta + 1.0));
+            float c = inversesqrt(t * t + 1.0);
+            mat3 turn = mat3(1.0);
+            turn[a][a] = turn[b][b] = c;
+            turn[b][a] = t * c;
+            turn[a][b] = -t * c;
+            m = transpose(turn) * m * turn;
+            axes = axes * turn;
+        }
+    }
+    values = vec3(m[0][0], m[1][1], m[2][2]);
+}
+float sumOf(vec3 v) { return v.x + v.y + v.z; }
+#endif
+
+#ifdef FX_SCATTER
+// a: how much softer than asked for, so that a part of a step can follow it
+void main() {
+    EACH_GRAIN
+    Numbers n = numbers();
+    float scale = pass.dt / pass.origin.w;
+    vec3 v = grainThree(i, StreamSpeed) * scale;
+    vec3 values;
+    mat3 axes;
+    axesOf(symmetric(i), values, axes);
+    vec3 strain = 0.5 * log(max(1.0 + values, 1e-4));
+    float hard = pass.a[0] * (n.snow ? min(exp(n.harder * (1.0 - exp(grains[grainWord(i, StreamPast)]))), Hardest) : 1.0);
+    vec3 stress = hard * (2.0 * n.shear * strain + n.bulk * sumOf(strain));
+    mat3 affine = changeOf(i) * pass.dt -
+                  4.0 * scale * scale * (axes * mat3(stress.x * axes[0].x, stress.y * axes[1].x, stress.z * axes[2].x, stress.x * axes[0].y, stress.y * axes[1].y, stress.z * axes[2].y,
+                                                     stress.x * axes[0].z, stress.y * axes[1].z, stress.z * axes[2].z));
+    ivec3 low = lowestNode(at);
+    mat3 w = shares(at);
+    for (int k = 0; k < 27; ++k) {
+        ivec3 o = ivec3(k % 3, k / 3 % 3, k / 9);
+        int node = nodeAt(low + o);
+        if (node < 0) continue;
+        float share = w[o.x].x * w[o.y].y * w[o.z].z;
+        ivec3 momentum = ivec3(round(share * (v + affine * (vec3(low + o) - at)) * MomentumUnit));
+        atomicAdd(nodes[node].x, int(round(share * WeightUnit)));
+        atomicAdd(nodes[node].y, momentum.x);
+        atomicAdd(nodes[node].z, momentum.y);
+        atomicAdd(nodes[node].w, momentum.z);
+    }
+}
+#endif
+
+#ifdef FX_GRID
+// a: gravity (3)
+void feel(int at, vec3 v, float unit) {
+    ivec3 whole = ivec3(round(v * unit));
+    for (int k = 0; k < 3; ++k) {
+        if (whole[k] != 0) atomicAdd(pushes[at + k], uint(whole[k]));
+    }
+}
+vec3 slid(vec3 rest, vec3 normal, float friction) { // what is left of a speed towards a wall
+    float into = dot(rest, normal);
+    if (into >= 0.0) return rest;
+    vec3 along = rest - into * normal;
+    float fast = length(along);
+    return fast <= -into * friction ? vec3(0.0) : along * (1.0 + into * friction / fast);
+}
+void main() {
+    EACH_NODE
+    ivec4 sum = nodes[node];
+    if (sum.x < 16) { // next to nothing
+        nodes[node] = ivec4(0);
+        return;
+    }
+    float weight = float(sum.x) / WeightUnit;
+    vec3 v = vec3(sum.yzw) / MomentumUnit / weight;
+    float scale = pass.dt / pass.origin.w;
+    vec3 world = worldOf(vec3(p));
+    vec3 push = vec3(pass.a[0], pass.a[1], pass.a[2]);
+    vec3 flow = vec3(0.0);
+    float response = 0.0;
+    for (int k = 0; k < pass.range.y; ++k) {
+        addForce(forces[pass.range.x + k], FieldPlace(world, v / scale, vec4(1.0, 0.0, 0.0, 0.0), pass.time), 1.0, push, response, flow);
+    }
+    v = (v + (push + flow) * pass.dt * scale) / (1.0 + response * pass.dt);
+
+    vec4 whose = pass.range.w > 0 ? solid[node * 2 + 1] : vec4(0.0);
+    if (whose.w != 0.0) {
+        int which = int(abs(whose.w)) - 1;
+        int body = colliders[which].kind.y - 1;
+        if (whose.w > 0.0) {
+            vec4 wall = solid[node * 2];
+            vec3 own = whose.xyz * scale;
+            vec3 after = slid(v - own, wall.xyz, wall.w) + own;
+            if (body >= 0) {
+                vec3 lost = weight * (v - after);
+                feel(body * 24, lost, PushUnit);
+                feel(body * 24 + 3, cross(world - colliders[which].shape.xyz, lost), PushUnit);
+            }
+            v = after;
+        } else if (body >= 0) {
+            feel(body * 24 + 6, weight * v, ShellUnit);
+            atomicAdd(pushes[body * 24 + 9], uint(round(weight * ShellUnit)));
+        }
+    }
+    float rub = numbers().rub;
+    for (int part = 0; part < 3; ++part) {
+        vec3 inwards = vec3(0.0);
+        if (float(p[part]) <= Rim && isClosed(part, false)) inwards[part] = 1.0;
+        if (float(p[part]) >= upperWall(part) && isClosed(part, true)) inwards[part] = -1.0;
+        if (inwards[part] != 0.0) v = slid(v, inwards, rub);
+    }
+    float fast = length(v);
+    v *= fast > Fastest ? Fastest / fast : 1.0;
+    nodes[node] = ivec4(sum.x, floatBitsToInt(v));
+}
+#endif
+
+#ifdef FX_GATHER
+void main() {
+    EACH_GRAIN
+    ivec3 low = lowestNode(at);
+    mat3 w = shares(at);
+    vec3 v = vec3(0.0);
+    mat3 change = mat3(0.0);
+    for (int k = 0; k < 27; ++k) {
+        ivec3 o = ivec3(k % 3, k / 3 % 3, k / 9);
+        int node = nodeAt(low + o);
+        if (node < 0) continue;
+        vec3 there = w[o.x].x * w[o.y].y * w[o.z].z * intBitsToFloat(nodes[node].yzw);
+        v += there;
+        change += 4.0 * outerProduct(there, vec3(low + o) - at);
+    }
+    at += v;
+    bool gone = any(isnan(at));
+    for (int part = 0; part < 3; ++part) {
+        float end = upperWall(part);
+        if (isClosed(part, false)) at[part] = max(at[part], Rim + 0.01);
+        if (isClosed(part, true)) at[part] = min(at[part], end - 0.01);
+        gone = gone || at[part] < Rim || at[part] > end;
+    }
+    if (gone) {
+        grains[grainWord(i, StreamPlace)] = Gone;
+        return;
+    }
+    putThree(i, StreamPlace, at);
+    putThree(i, StreamSpeed, v * pass.origin.w / pass.dt);
+    for (uint column = 0u; column < 3u; ++column) {
+        putThree(i, StreamChange + 3u * column, change[column] / pass.dt);
+    }
+    // How it is strained now: (1 + change) (1 + b) (1 + change)^T - 1, less what it does not bear.
+    mat3 b = symmetric(i);
+    mat3 half_ = change + change * b;
+    b += half_ + transpose(change) + half_ * transpose(change) + b * transpose(change);
+    b = 0.5 * (b + transpose(b));
+    vec3 values;
+    mat3 axes;
+    axesOf(b, values, axes);
+    vec3 strain = 0.5 * log(max(1.0 + values, 1e-4));
+    Numbers n = numbers();
+    float past = grains[grainWord(i, StreamPast)];
+    vec3 had = strain;
+    vec3 left;
+    if (n.snow) { // Stomakhin et al. 2013
+        left = clamp(strain, n.pressed, n.stretched);
+        past = clamp(past + sumOf(strain - left), -1.0, 1.0);
+    } else { // Drucker-Prager (Klar et al. 2016); `past`: it took up room it gives back before it bears again (Tampubolon et al. 2017)
+        strain += past / 3.0 - n.cohesion;
+        float all = sumOf(strain);
+        vec3 slides = strain - all / 3.0;
+        float much = length(slides);
+        past = 0.0;
+        if (all >= 0.0) {
+            past = min(all, 0.2);
+            left = vec3(0.0);
+        } else {
+            float over = much + (3.0 * n.bulk + 2.0 * n.shear) / (2.0 * n.shear) * all * n.slide;
+            left = over > 0.0 ? strain - slides * (over / much) : strain;
+        }
+        left += n.cohesion;
+    }
+    if (left != had) {
+        vec3 square = exp(2.0 * left) - 1.0;
+        b = axes * mat3(square.x * axes[0].x, square.y * axes[1].x, square.z * axes[2].x, square.x * axes[0].y, square.y * axes[1].y, square.z * axes[2].y,
+                        square.x * axes[0].z, square.y * axes[1].z, square.z * axes[2].z);
+    }
+    putThree(i, StreamStrain, vec3(b[0][0], b[1][1], b[2][2]));
+    putThree(i, StreamStrain + 3u, vec3(b[0][1], b[0][2], b[1][2]));
+    grains[grainWord(i, StreamPast)] = past;
+}
+#endif
+
+#ifdef FX_SETTLE
+// Sums of a step, 12 floats behind the whole numbers: the mean force and its torque (N,
+// N m, round the place of the body), the speed of the grains round it x their weight, that.
+// a: N of the unit of a momentum; a cell a part in m / s; bodies. number: 1 begins.
+void main() {
+    uint body = gl_GlobalInvocationID.x;
+    if (body >= uint(pass.a[2])) {
+        return;
+    }
+    for (uint k = 0u; k < 10u; ++k) {
+        uint at = body * 24u + k;
+        float unit = k < 6u ? pass.a[0] / PushUnit : k < 9u ? pass.a[1] / ShellUnit : 1.0 / ShellUnit;
+        float before = pass.number == 1 ? 0.0 : uintBitsToFloat(pushes[at + 12u]);
+        pushes[at + 12u] = floatBitsToUint(before + float(int(pushes[at])) * unit);
+        pushes[at] = 0u;
+    }
+}
+#endif
+
+#ifdef FX_PUBLISH
+// Where they are seen: a step of particles.comp (dt) ends where the grain is.
+void main() {
+    uint i;
+    if (!listedGrain(gl_WorkGroupID, gl_LocalInvocationID.x, i)) {
+        return;
+    }
+    vec3 at = grainThree(i, StreamPlace);
+    vec3 v = grainThree(i, StreamSpeed);
+    bool gone = at.x <= Gone * 0.5;
+    vec3 world = worldOf(at) - v * pass.dt;
+    float numbers_[8] = float[8](world.x, world.y, world.z, v.x, v.y, v.z, 1.0e9, gone ? 0.0 : 2.0e9); // always in the middle of its life
+    uint w = wordOf(pass.base, pass.span, i, 0u);
+    for (uint stream = gone ? 6u : 0u; stream < 8u; ++stream) {
+        words[w + stream * pass.span] = floatBitsToUint(numbers_[stream]);
+    }
+    words[w + StreamSizeSeed * pass.span] = 0x3C00u | (floatBitsToUint(grains[grainWord(i, StreamSeed)]) << 16);
+    words[w + StreamColor * pass.span] = 0xFFFFFFFFu;
+}
+#endif

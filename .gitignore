@@ -1,0 +1,57 @@
+# Build folders
+/build*/
+/.deps/
+/cmake-build-*/
+/out/
+vcpkg_installed/
+
+# Private: notes, tool settings, local presets, keys
+/notes/
+CMakeUserPresets.json
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+
+# IDE folders
+.idea/
+.vs/
+.vscode/
+*.user
+*.suo
+
+# Compiled files
+*.o
+*.obj
+!/tests/Assets/**/*.obj
+*.exe
+*.dll
+*.pdb
+*.out
+*.app
+*.dmg
+
+# CMake leftovers
+CMakeCache.txt
+CMakeFiles/
+cmake_install.cmake
+install_manifest.txt
+Testing/
+
+# What the program and the system leave behind
+*.log
+*.dmp
+*.tmp
+*.bak
+*.parts/
+*.yosuvfx
+__pycache__/
+*.pyc
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# Made by make_sound_library
+/resources/audio/library/

@@ -1,0 +1,226 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// What flows round every rigid body (Simulation/Rigid/RigidFlow.h). It is looked at just
+// outside of the body: within it there is only what the body itself forces on the grid.
+//
+//   FX_AIR     the mean speed and rotation of a volume on a shell round it; over a whole
+//              shell what the body does to the flow cancels out
+//   FX_LIQUID  the surface round it as a plane, and the mean speed below that
+//   FX_GRAINS  what sand and snow (Shaders/grains.comp) did to it in the step
+//   FX_SPRINGS what cloth, ropes and soft bodies did (Shaders/deform.comp)
+
+layout(local_size_x = 16) in;
+
+struct Body {
+    vec4 turn;   // quaternion
+    vec4 centre; // of the box round it, in the world
+    vec4 extent; // half its size
+};
+struct Flow { // RigidFlow
+    vec4 air;    // x what it does
+    vec4 turn;   // height of the liquid
+    vec4 liquid; // density
+    vec4 slope;
+    vec4 press;  // force of the grains; 1: some are near
+    vec4 twist;
+    vec4 drift;  // how fast those go; how much there is of it
+    vec4 pull;   // force of what bends; 1: there is some
+    vec4 wrench;
+    vec4 kick;   // how much faster it became than it was thought to be
+    vec4 whirl;
+    vec4 shift;  // how much farther it got
+    vec4 twirl;
+};
+layout(std430, set = 0, binding = 0) readonly buffer Bodies { Body bodies[]; };
+layout(std430, set = 0, binding = 1) buffer Flows { Flow flows[]; };
+
+layout(push_constant) uniform Pass {
+    vec4 origin; // of the grid; voxel
+    ivec4 size;  // bodies
+    float push;  // air: x what it does; liquid: its density; grains: x what they do
+} pass;
+
+vec3 turned(vec4 q, vec3 v) { return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v); }
+
+#ifdef FX_AIR
+#include "Volumes/bricks.glsl"
+layout(set = 0, binding = 2) uniform sampler3D table;
+layout(set = 0, binding = 3) uniform sampler3D velocityField;
+
+vec3 velocityAt(vec3 at) { // cells; still air outside of the grid
+    if (any(lessThan(at, vec3(0.0))) || any(greaterThan(at, vec3(pass.size.xyz)))) {
+        return vec3(0.0);
+    }
+    return vec3(mixedIn(table, velocityField, pass.size.xyz, at + vec3(0.5, 0.0, 0.0)).x, mixedIn(table, velocityField, pass.size.xyz, at + vec3(0.0, 0.5, 0.0)).y,
+                mixedIn(table, velocityField, pass.size.xyz, at + vec3(0.0, 0.0, 0.5)).z);
+}
+
+const int Side = 4; // places along the edge of a side
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= uint(pass.size.w)) {
+        return;
+    }
+    Body body = bodies[row];
+    vec3 extent = body.extent.xyz + 2.0 * pass.origin.w;
+    vec3 way[Side * Side * 6];
+    vec3 speed[Side * Side * 6];
+    vec3 mean = vec3(0.0);
+    for (int i = 0; i < way.length(); ++i) {
+        int side = i / (Side * Side);
+        vec3 p;
+        p[side >> 1] = (side & 1) == 0 ? -1.0 : 1.0;
+        p[((side >> 1) + 1) % 3] = (float(i % Side) + 0.5) / float(Side) * 2.0 - 1.0;
+        p[((side >> 1) + 2) % 3] = (float(i / Side % Side) + 0.5) / float(Side) * 2.0 - 1.0;
+        way[i] = turned(body.turn, p * extent);
+        speed[i] = velocityAt((body.centre.xyz + way[i] - pass.origin.xyz) / pass.origin.w);
+        mean += speed[i] / float(way.length());
+    }
+    vec3 swirl = vec3(0.0);
+    float reach = 0.0;
+    for (int i = 0; i < way.length(); ++i) {
+        swirl += cross(way[i], speed[i] - mean);
+        reach += dot(way[i], way[i]);
+    }
+    // Of several volumes the strongest wind counts.
+    if (length(mean) * pass.push > length(flows[row].air.xyz) * flows[row].air.w || flows[row].air.w == 0.0) {
+        flows[row].air = vec4(mean, pass.push);
+        flows[row].turn.xyz = 1.5 * swirl / max(reach, 1e-12);
+    }
+}
+#endif
+
+#ifdef FX_LIQUID
+layout(std430, set = 0, binding = 2) readonly buffer Level { float level[]; };
+layout(std430, set = 0, binding = 3) readonly buffer Speeds { float speeds[]; }; // 3 a cell, on its lower faces
+
+int cellAt(ivec3 p) { return p.x + pass.size.x * (p.y + pass.size.y * p.z); }
+float levelAt(vec3 at) { // cells
+    vec3 q = clamp(at - 0.5, vec3(0.0), vec3(pass.size.xyz) - 1.001);
+    ivec3 base = ivec3(q);
+    vec3 t = q - vec3(base);
+    float sum = 0.0;
+    for (int i = 0; i < 8; ++i) {
+        ivec3 o = ivec3(i & 1, (i >> 1) & 1, i >> 2);
+        vec3 w = mix(1.0 - t, t, vec3(o));
+        sum += w.x * w.y * w.z * clamp(level[cellAt(base + o)], -4.0, 4.0); // far off is only far off
+    }
+    return sum;
+}
+vec3 speedAt(vec3 at) {
+    ivec3 p = clamp(ivec3(at), ivec3(0), pass.size.xyz - 2);
+    int here = cellAt(p) * 3;
+    return 0.5 * vec3(speeds[here] + speeds[cellAt(p + ivec3(1, 0, 0)) * 3], speeds[here + 1] + speeds[cellAt(p + ivec3(0, 1, 0)) * 3 + 1],
+                      speeds[here + 2] + speeds[cellAt(p + ivec3(0, 0, 1)) * 3 + 2]);
+}
+
+const int Columns = 16;
+const int Steps = 64;
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= uint(pass.size.w)) {
+        return;
+    }
+    Body body = bodies[row];
+    // The upright box round it.
+    vec3 extent = abs(turned(body.turn, vec3(body.extent.x, 0.0, 0.0))) + abs(turned(body.turn, vec3(0.0, body.extent.y, 0.0))) + abs(turned(body.turn, vec3(0.0, 0.0, body.extent.z)));
+    vec3 middle = (body.centre.xyz - pass.origin.xyz) / pass.origin.w;
+    extent = extent / pass.origin.w + vec3(2.0, 3.0, 2.0);
+    float top = min(middle.y + extent.y, float(pass.size.y));
+    float bottom = max(middle.y - extent.y, 0.0);
+    vec4 found[Columns]; // place, height; 1: there is one
+    float sum = 0.0;
+    float columns = 0.0;
+    vec3 speed = vec3(0.0);
+    float wet = 0.0;
+    for (int i = 0; i < Columns; ++i) {
+        float angle = 6.2831853 * float(i) / float(Columns);
+        vec2 way = vec2(cos(angle), sin(angle)) * extent.xz;
+        vec2 at = middle.xz + way;
+        found[i] = vec4(way, bottom, 0.0);
+        if (top <= bottom || any(lessThan(at, vec2(0.0))) || any(greaterThan(at, vec2(pass.size.xz)))) {
+            continue; // beyond a wall
+        }
+        found[i].w = 1.0;
+        float stride = (top - bottom) / float(Steps);
+        float above = 1.0;
+        for (int s = 0; s <= Steps; ++s) {
+            float y = top - stride * float(s);
+            float here = levelAt(vec3(at.x, y, at.y));
+            if (here < 0.0) {
+                if (found[i].z == bottom) {
+                    found[i].z = s == 0 ? top : y + stride * here / min(here - above, -1e-6);
+                }
+                speed += speedAt(vec3(at.x, y, at.y));
+                wet += 1.0;
+            }
+            above = here;
+        }
+        sum += found[i].z;
+        columns += 1.0;
+    }
+    if (wet == 0.0) {
+        return;
+    }
+    float height = sum / columns;
+    // The plane through them: its middle is that of the columns.
+    vec2 centre = vec2(0.0);
+    for (int i = 0; i < Columns; ++i) {
+        centre += found[i].w * found[i].xy / columns;
+    }
+    vec3 grows = vec3(0.0); // xx, xz, zz
+    vec2 rises = vec2(0.0);
+    for (int i = 0; i < Columns; ++i) {
+        vec2 d = found[i].xy - centre;
+        grows += found[i].w * vec3(d.x * d.x, d.x * d.y, d.y * d.y);
+        rises += found[i].w * d * (found[i].z - height);
+    }
+    float whole = grows.x * grows.z - grows.y * grows.y;
+    vec2 slope = whole > 1e-3 ? vec2(grows.z * rises.x - grows.y * rises.y, grows.x * rises.y - grows.y * rises.x) / whole : vec2(0.0);
+    slope = clamp(slope, vec2(-1.0), vec2(1.0)); // steeper it breaks
+    flows[row].turn.w = pass.origin.y + (height - dot(slope, centre)) * pass.origin.w;
+    flows[row].slope.xy = slope;
+    flows[row].liquid = vec4(speed / wet, pass.push);
+}
+#endif
+
+#ifdef FX_GRAINS
+layout(std430, set = 0, binding = 2) readonly buffer Pushes { float pushes[]; }; // 24 a body, FX_SETTLE
+
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= uint(pass.size.w) || row >= uint(pushes.length()) / 24u) {
+        return;
+    }
+    uint at = row * 24u + 12u;
+    float near_ = pushes[at + 9u];
+    if (near_ <= 0.0) {
+        return;
+    }
+    flows[row].press = vec4(vec3(pushes[at], pushes[at + 1u], pushes[at + 2u]) * pass.push, 1.0);
+    flows[row].twist = vec4(vec3(pushes[at + 3u], pushes[at + 4u], pushes[at + 5u]) * pass.push, 0.0);
+    flows[row].drift = vec4(vec3(pushes[at + 6u], pushes[at + 7u], pushes[at + 8u]) / near_, near_);
+}
+#endif
+
+#ifdef FX_SPRINGS
+layout(std430, set = 0, binding = 2) readonly buffer Felt { float felt[]; }; // Shaders/Simulation/deform.glsl
+
+vec3 feltAt(uint at) { return vec3(felt[at], felt[at + 1u], felt[at + 2u]); }
+void main() {
+    uint row = gl_GlobalInvocationID.x;
+    if (row >= uint(pass.size.w) || row >= uint(felt.length()) / 64u) {
+        return;
+    }
+    uint at = row * 64u;
+    flows[row].pull = vec4(feltAt(at + 8u), 1.0);
+    flows[row].wrench = vec4(feltAt(at + 11u), 0.0);
+    flows[row].kick = vec4(feltAt(at + 17u), 0.0);
+    flows[row].whirl = vec4(feltAt(at + 23u), 0.0);
+    flows[row].shift = vec4(feltAt(at + 14u), 0.0);
+    flows[row].twirl = vec4(feltAt(at + 20u), 0.0);
+}
+#endif

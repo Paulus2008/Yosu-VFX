@@ -1,0 +1,138 @@
+{
+    "about": [
+        "Reproducible transition scenarios (timeline_widget_tests: testTransitionScenarios).",
+        "Timeline 24 fps, canvas 64x36. clip_a: red (x < 32) | green; clip_b: blue (x < 32) | yellow.",
+        "Clip A frames 0..47, clip B frames 48..95: one cut at frame 48.",
+        "A transition of 12 frames covers frames 42..53; progress p = (frame - 41) / 13.",
+        "Each scenario drops the effect like the Effects library, sets the length like the Inspector,",
+        "then compares the composed picture (CPU reference = GPU, see vulkan_export_tests) at the samples.",
+        "Samples are read in row y = 10; rgb in 0..1."
+    ],
+    "framesPerSecond": 24,
+    "canvas": [64, 36],
+    "clips": [
+        {"file": "clip_a.ppm", "start": 0, "duration": 48},
+        {"file": "clip_b.ppm", "start": 48, "duration": 48}
+    ],
+    "scenarios": [
+        {
+            "name": "Cross Dissolve", "effect": "crossDissolve", "clip": 1, "edge": "start", "frames": 12,
+            "window": [42, 12],
+            "samples": [
+                {"frame": 41, "x": 10, "rgb": [1, 0, 0]},
+                {"frame": 42, "x": 10, "rgb": [0.9231, 0, 0.0769]},
+                {"frame": 48, "x": 10, "rgb": [0.4615, 0, 0.5385]},
+                {"frame": 48, "x": 40, "rgb": [0.5385, 1, 0]},
+                {"frame": 53, "x": 10, "rgb": [0.0769, 0, 0.9231]},
+                {"frame": 54, "x": 10, "rgb": [0, 0, 1]},
+                {"frame": 54, "x": 40, "rgb": [1, 1, 0]}
+            ]
+        },
+        {
+            "name": "Dip to Black", "effect": "dipToBlack", "clip": 1, "edge": "start", "frames": 12,
+            "window": [42, 12],
+            "samples": [
+                {"frame": 41, "x": 10, "rgb": [1, 0, 0]},
+                {"frame": 45, "x": 10, "rgb": [0.3846, 0, 0]},
+                {"frame": 47, "x": 10, "rgb": [0.0769, 0, 0]},
+                {"frame": 48, "x": 10, "rgb": [0, 0, 0.0769]},
+                {"frame": 50, "x": 10, "rgb": [0, 0, 0.3846]},
+                {"frame": 54, "x": 10, "rgb": [0, 0, 1]}
+            ]
+        },
+        {
+            "name": "Dip to White", "effect": "dipToWhite", "clip": 1, "edge": "start", "frames": 12,
+            "window": [42, 12],
+            "samples": [
+                {"frame": 45, "x": 10, "rgb": [1, 0.6154, 0.6154]},
+                {"frame": 50, "x": 10, "rgb": [0.6154, 0.6154, 1]},
+                {"frame": 54, "x": 10, "rgb": [0, 0, 1]}
+            ]
+        },
+        {
+            "name": "Wipe (edge moves left to right)", "effect": "wipe", "clip": 1, "edge": "start", "frames": 12,
+            "window": [42, 12],
+            "samples": [
+                {"frame": 42, "x": 4, "rgb": [0, 0, 1]},
+                {"frame": 42, "x": 5, "rgb": [1, 0, 0]},
+                {"frame": 48, "x": 33, "rgb": [1, 1, 0]},
+                {"frame": 48, "x": 34, "rgb": [0, 1, 0]},
+                {"frame": 53, "x": 58, "rgb": [1, 1, 0]},
+                {"frame": 53, "x": 59, "rgb": [0, 1, 0]}
+            ]
+        },
+        {
+            "name": "Slide (incoming from the right over the outgoing)", "effect": "slide", "clip": 1, "edge": "start", "frames": 12,
+            "window": [42, 12],
+            "samples": [
+                {"frame": 45, "x": 10, "rgb": [1, 0, 0]},
+                {"frame": 45, "x": 43, "rgb": [0, 1, 0]},
+                {"frame": 45, "x": 44, "rgb": [0, 0, 1]},
+                {"frame": 48, "x": 29, "rgb": [1, 0, 0]},
+                {"frame": 48, "x": 30, "rgb": [0, 0, 1]},
+                {"frame": 48, "x": 61, "rgb": [0, 0, 1]},
+                {"frame": 48, "x": 62, "rgb": [1, 1, 0]}
+            ]
+        },
+        {
+            "name": "Push (outgoing pushed out to the left)", "effect": "push", "clip": 1, "edge": "start", "frames": 12,
+            "window": [42, 12],
+            "samples": [
+                {"frame": 45, "x": 11, "rgb": [1, 0, 0]},
+                {"frame": 45, "x": 12, "rgb": [0, 1, 0]},
+                {"frame": 45, "x": 43, "rgb": [0, 1, 0]},
+                {"frame": 45, "x": 44, "rgb": [0, 0, 1]},
+                {"frame": 48, "x": 0, "rgb": [0, 1, 0]},
+                {"frame": 48, "x": 29, "rgb": [0, 1, 0]},
+                {"frame": 48, "x": 30, "rgb": [0, 0, 1]},
+                {"frame": 48, "x": 62, "rgb": [1, 1, 0]}
+            ]
+        },
+        {
+            "name": "Push dropped on the end of clip A (same cut)", "effect": "push", "clip": 0, "edge": "end", "frames": 12,
+            "window": [42, 12],
+            "samples": [
+                {"frame": 48, "x": 30, "rgb": [0, 0, 1]}
+            ]
+        },
+        {
+            "name": "Fade In (on clip B)", "effect": "fadeIn", "clip": 1, "edge": "start", "frames": 12,
+            "samples": [
+                {"frame": 48, "x": 10, "rgb": [0, 0, 0]},
+                {"frame": 51, "x": 10, "rgb": [0, 0, 0.25]},
+                {"frame": 54, "x": 10, "rgb": [0, 0, 0.5]},
+                {"frame": 60, "x": 10, "rgb": [0, 0, 1]}
+            ]
+        },
+        {
+            "name": "Fade Out (on clip A)", "effect": "fadeOut", "clip": 0, "edge": "end", "frames": 12,
+            "samples": [
+                {"frame": 35, "x": 10, "rgb": [1, 0, 0]},
+                {"frame": 41, "x": 10, "rgb": [0.5, 0, 0]},
+                {"frame": 44, "x": 10, "rgb": [0.25, 0, 0]},
+                {"frame": 47, "x": 10, "rgb": [0, 0, 0]},
+                {"frame": 48, "x": 10, "rgb": [0, 0, 1]}
+            ]
+        },
+        {
+            "name": "Length is clamped to what both clips cover", "effect": "crossDissolve", "clip": 1, "edge": "start", "frames": 500,
+            "window": [0, 96]
+        },
+        {
+            "name": "Fade length is clamped to the clip", "effect": "fadeIn", "clip": 1, "edge": "start", "frames": 500,
+            "fadeFrames": 48
+        },
+        {
+            "name": "Fade Out + Push at the same cut is blocked", "setup": [{"effect": "push", "clip": 1, "edge": "start"}],
+            "effect": "fadeOut", "clip": 0, "edge": "end", "verdict": "blocked"
+        },
+        {
+            "name": "Push onto a Fade In is blocked", "setup": [{"effect": "fadeIn", "clip": 1, "edge": "start"}],
+            "effect": "push", "clip": 1, "edge": "start", "verdict": "blocked"
+        },
+        {
+            "name": "A transition at the open end of the timeline is blocked",
+            "effect": "wipe", "clip": 1, "edge": "end", "verdict": "blocked"
+        }
+    ]
+}

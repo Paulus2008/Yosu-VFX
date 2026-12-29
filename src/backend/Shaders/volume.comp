@@ -1,0 +1,555 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Smoke and fire on a grid of which only the bricks that hold something are there
+// (Volumes/bricks.glsl); every workgroup does one. Velocities lie on the lower faces of a
+// cell (x on its left, y below, z behind), everything else in its middle.
+//
+//   FX_CARRY    a guess: every value from where the flow brought it (semi-Lagrange)
+//   FX_CORRECT  the guess carried back shows its error; half of it taken off, kept
+//               within the values it came from (MacCormack)
+//   FX_FEED     sources, burning, cooling, dissipation
+//   FX_CURL     the rotation of the flow
+//   FX_FORCE    buoyancy, confinement of the vortices, turbulence, wind, forces; colliders
+//   FX_DIVERGE  what flows out of a cell
+//   FX_PRESS    a half of the cells of a red-black step for the pressure
+//   FX_PROJECT  the pressure taken off: nothing flows out of a cell any more
+//   FX_LIGHT    how much light reaches a place
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
+
+#include "Simulation/simulation.glsl"
+#include "Volumes/bricks.glsl"
+
+// Scalars: density, temperature, fuel, what burns now.
+layout(set = 0, binding = 7) uniform sampler3D velocityField;
+layout(set = 0, binding = 8) uniform sampler3D scalarField;
+layout(set = 0, binding = 9) uniform sampler3D guessField; // or the curl
+layout(set = 0, binding = 10, rgba16f) uniform writeonly image3D outField;
+layout(set = 0, binding = 11, r32f) uniform image3D pressure;
+layout(set = 0, binding = 12, r32f) uniform image3D divergence;
+layout(set = 0, binding = 13) uniform sampler3D table;
+layout(std430, set = 0, binding = 14) readonly buffer Bricks {
+    BrickHead head;
+    BrickRow rows[];
+} bricks;
+
+layout(push_constant) uniform Pass {
+    vec4 origin; // voxel
+    ivec4 size;  // 1: velocities, else scalars; colour of the red-black step
+    float dt;
+    float time;
+    int firstSource;
+    int sourceCount;
+    int firstObstacle;
+    int obstacles;
+    int closedFloor;
+    float frame;
+    float a[14]; // by the pass
+} pass;
+
+// The cell to do, and where it lies in the atlases. False: there is none.
+bool cellOf(out ivec3 p, out ivec3 spot) {
+    uint number = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (number >= bricks.head.used) {
+        return false;
+    }
+    BrickRow row = bricks.rows[number];
+    p = unpackedBrick(row.brick) * Brick + ivec3(gl_LocalInvocationID);
+    spot = atlasOf(int(row.slot), ivec3(gl_LocalInvocationID));
+    return true;
+}
+int slotOf(ivec3 p) { return slotAt(table, p); } // within the domain
+ivec3 spotOf(ivec3 p) {
+    p = clamp(p, ivec3(0), pass.size.xyz - 1);
+    return atlasOf(slotOf(p), p);
+}
+// The same for one next to a cell that is known.
+ivec3 spotBeside(ivec3 p, ivec3 spot, ivec3 q) { return p >> 3 == q >> 3 ? spot + (q - p) : spotOf(q); }
+vec4 valueAt(sampler3D field, ivec3 p) { return texelFetch(field, spotOf(p), 0); }
+vec4 mixedAt(sampler3D field, vec3 at) { return mixedIn(table, field, pass.size.xyz, at); }
+vec3 worldOf(vec3 at) { return pass.origin.xyz + at * pass.origin.w; }
+
+// Velocity at a place of the grid (cells), each part from its own faces.
+vec3 velocityAt(vec3 at) {
+    return vec3(mixedAt(velocityField, at + vec3(0.5, 0.0, 0.0)).x,
+                mixedAt(velocityField, at + vec3(0.0, 0.5, 0.0)).y,
+                mixedAt(velocityField, at + vec3(0.0, 0.0, 0.5)).z);
+}
+// Where the flow was `seconds` ago (a middle step on the way).
+vec3 backFrom(vec3 at, float seconds) {
+    float cells = seconds / pass.origin.w;
+    vec3 middle = at - 0.5 * cells * velocityAt(at);
+    return at - cells * velocityAt(middle);
+}
+
+#if defined(FX_CARRY) || defined(FX_CORRECT)
+
+vec4 scalarsAt(vec3 at) {
+    // Nothing comes in from outside.
+    bool inside = all(greaterThanEqual(at, vec3(0.0))) && all(lessThanEqual(at, vec3(pass.size.xyz)));
+    return inside ? mixedAt(scalarField, at) : vec4(0.0);
+}
+#endif
+
+#ifdef FX_CARRY
+void main() {
+    ivec3 p;
+    ivec3 spot;
+    if (!cellOf(p, spot)) {
+        return;
+    }
+    vec3 middle = vec3(p) + 0.5;
+    vec4 value;
+    if (pass.size.w == 0) {
+        value = scalarsAt(backFrom(middle, pass.dt));
+    } else {
+        value.x = velocityAt(backFrom(middle - vec3(0.5, 0.0, 0.0), pass.dt)).x;
+        value.y = velocityAt(backFrom(middle - vec3(0.0, 0.5, 0.0), pass.dt)).y;
+        value.z = velocityAt(backFrom(middle - vec3(0.0, 0.0, 0.5), pass.dt)).z;
+        value.w = 0.0;
+    }
+    imageStore(outField, spot, value);
+}
+#endif
+
+#ifdef FX_CORRECT
+// The smallest and the largest of the eight values a place is mixed from.
+void rangeAt(sampler3D field, vec3 at, out vec4 low, out vec4 high) {
+    ivec3 base = ivec3(floor(at - 0.5));
+    low = vec4(1e30);
+    high = vec4(-1e30);
+    for (int i = 0; i < 8; ++i) {
+        vec4 v = valueAt(field, base + ivec3(i & 1, (i >> 1) & 1, i >> 2));
+        low = min(low, v);
+        high = max(high, v);
+    }
+}
+float correctedPart(int part, vec3 middle, ivec3 spot) {
+    vec3 face = middle;
+    face[part] -= 0.5;
+    vec3 back = backFrom(face, pass.dt);
+    vec3 shift = vec3(0.0);
+    shift[part] = 0.5;
+    float guess = texelFetch(guessField, spot, 0)[part];
+    float again = mixedAt(guessField, backFrom(face, -pass.dt) + shift)[part];
+    vec4 low;
+    vec4 high;
+    rangeAt(velocityField, back + shift, low, high);
+    return clamp(guess + 0.5 * (texelFetch(velocityField, spot, 0)[part] - again), low[part], high[part]);
+}
+void main() {
+    ivec3 p;
+    ivec3 spot;
+    if (!cellOf(p, spot)) {
+        return;
+    }
+    vec3 middle = vec3(p) + 0.5;
+    if (pass.size.w != 0) {
+        imageStore(outField, spot, vec4(correctedPart(0, middle, spot), correctedPart(1, middle, spot), correctedPart(2, middle, spot), texelFetch(velocityField, spot, 0).w)); // where the walls were
+        return;
+    }
+    vec3 back = backFrom(middle, pass.dt);
+    vec4 guess = texelFetch(guessField, spot, 0);
+    if (any(lessThan(back, vec3(0.5))) || any(greaterThan(back, vec3(pass.size.xyz) - 0.5))) {
+        imageStore(outField, spot, guess); // from the edge: the simple answer
+        return;
+    }
+    vec4 again = mixedAt(guessField, backFrom(middle, -pass.dt));
+    vec4 low;
+    vec4 high;
+    rangeAt(scalarField, back, low, high);
+    imageStore(outField, spot, clamp(guess + 0.5 * (texelFetch(scalarField, spot, 0) - again), low, high));
+}
+#endif
+
+#if defined(FX_FEED) || defined(FX_FORCE) || defined(FX_DIVERGE)
+// How much of a source is at a place, 0..1; of a field as much as it says.
+float shareOf(SourceRecord s, vec3 world, vec4 matter, out vec3 local) {
+    local = (s.inverse * vec4(world, 1.0)).xyz;
+    if (s.shape.w == 3.0) {
+        return 0.0; // a front brings nothing with it
+    }
+    float scale = scaleOf(s.world);
+    float gap;
+    if (s.shape.w == 0.0 || s.shape.w == 4.0) {
+        vec3 q = abs(local) - 0.5 * s.shape.xyz;
+        gap = length(max(q, 0.0)) + min(max(q.x, max(q.y, q.z)), 0.0);
+    } else if (s.shape.w == 1.0) {
+        vec3 radii = max(0.5 * s.shape.xyz, 1e-6);
+        float k = length(local / radii);
+        gap = (k - 1.0) * min(radii.x, min(radii.y, radii.z));
+    } else {
+        gap = fieldAt(s.kind.x, local);
+    }
+    float soft = max(s.amounts.w, pass.origin.w);
+    float share = smoothstep(0.0, 1.0, 0.5 - gap * scale / soft);
+    if (s.velocity.w > 0.0 && share > 0.0) {
+        float n = turningNoise(world * 4.0 / max(s.shape.x * scale, 1e-3), pass.time * 3.0, 9u);
+        share *= clamp(1.0 + s.velocity.w * 2.5 * n, 0.0, 2.0);
+    }
+    if (s.shape.w == 4.0 && share > 0.0) {
+        share *= max(fieldAmountAt(s.kind.x, FieldPlace(world, vec3(0.0), matter, pass.time)), 0.0);
+    }
+    return share;
+}
+#endif
+
+#ifdef FX_FEED
+// a: dissipation, cooling, burning (1 / s), soot of the fuel, its heat, how many cells before an open side of the box smoke thins out
+float leftNearSide(ivec3 p) {
+    if (pass.a[5] <= 0.0) {
+        return 1.0;
+    }
+    vec3 low = vec3(p);
+    low.y = pass.closedFloor != 0 ? pass.a[5] : low.y;
+    vec3 away = min(low, vec3(pass.size.xyz - 1 - p));
+    return smoothstep(0.0, pass.a[5], min(away.x, min(away.y, away.z)));
+}
+void main() {
+    ivec3 p;
+    ivec3 spot;
+    if (!cellOf(p, spot)) {
+        return;
+    }
+    vec4 value = max(texelFetch(scalarField, spot, 0), 0.0);
+    float burnt = value.z * (1.0 - exp(-pass.a[2] * pass.dt));
+    value.z -= burnt;
+    value.x = value.x * exp(-pass.a[0] * pass.dt) + burnt * pass.a[3];
+    value.y = value.y * exp(-pass.a[1] * pass.dt) + burnt * pass.a[4];
+    value.w = burnt / pass.dt;
+    vec3 world = worldOf(vec3(p) + 0.5);
+    for (int i = 0; i < pass.sourceCount; ++i) {
+        SourceRecord s = sources[pass.firstSource + i];
+        vec3 local;
+        float share = shareOf(s, world, value, local);
+        value.x += share * s.amounts.x * pass.dt;
+        value.z += share * s.amounts.z * pass.dt;
+        value.y = max(value.y, share * s.amounts.y); // hot is hot, however long
+    }
+    value *= leftNearSide(p); // else the box would be seen, cut out of the smoke
+    // What is too little to see is nothing: empty bricks cost no file.
+    value *= vec4(greaterThan(value, vec4(1e-4)));
+    if (pass.obstacles > 0 && texelFetch(velocityField, spot, 0).w > 0.5) {
+        value = vec4(0.0); // inside a wall
+    }
+    imageStore(outField, spot, min(value, 65000.0));
+}
+#endif
+
+#ifdef FX_CURL
+void main() {
+    ivec3 p;
+    ivec3 spot;
+    if (!cellOf(p, spot)) {
+        return;
+    }
+    vec3 at = vec3(p) + 0.5;
+    vec3 dx = velocityAt(at + vec3(1, 0, 0)) - velocityAt(at - vec3(1, 0, 0));
+    vec3 dy = velocityAt(at + vec3(0, 1, 0)) - velocityAt(at - vec3(0, 1, 0));
+    vec3 dz = velocityAt(at + vec3(0, 0, 1)) - velocityAt(at - vec3(0, 0, 1));
+    vec3 curl = vec3(dy.z - dz.y, dz.x - dx.z, dx.y - dy.x) / (2.0 * pass.origin.w);
+    imageStore(outField, spot, vec4(curl, length(curl)));
+}
+#endif
+
+#if defined(FX_FORCE) || defined(FX_PROJECT) || defined(FX_DIVERGE) || defined(FX_PRESS)
+// The collider a cell lies in, or -1.
+int solidAt(vec3 at) {
+    vec3 world = worldOf(at);
+    for (int i = 0; i < pass.obstacles; ++i) {
+        ColliderRecord c = colliders[pass.firstObstacle + i];
+        vec3 local = (c.inverse * vec4(world, 1.0)).xyz;
+        if (c.kind.x == ColliderCard) {
+            if (all(lessThan(abs(local.xy), c.shape.xy)) && abs(local.z) * scaleOf(c.world) < max(c.surface.x, 0.75 * pass.origin.w)) {
+                return pass.firstObstacle + i;
+            }
+        } else if (fieldAt(c.kind.z, local) * scaleOf(c.world) < c.surface.x) {
+            return pass.firstObstacle + i;
+        }
+    }
+    return -1;
+}
+bool walled(ivec3 p) { return pass.closedFloor != 0 && p.y < 0; }
+#endif
+
+#ifdef FX_FORCE
+vec3 speedOf(ColliderRecord c, vec3 world) { return motionOf(c, (c.inverse * vec4(world, 1.0)).xyz, pass.frame) * c.surface.z; }
+bool wasSolid(ivec3 p) { return all(greaterThanEqual(p, ivec3(0))) && all(lessThan(p, pass.size.xyz)) && valueAt(velocityField, p).w > 0.5; }
+
+const float MostGain = 0.25;
+
+// a: buoyancy, weight, confinement, turbulence, its frequency, wind (3), more
+// confinement next to walls, first force and forces
+void main() {
+    ivec3 p;
+    ivec3 spot;
+    if (!cellOf(p, spot)) {
+        return;
+    }
+    vec3 v = texelFetch(velocityField, spot, 0).xyz;
+    vec3 middle = vec3(p) + 0.5;
+    float confinement = pass.a[2];
+    if (pass.obstacles > 0 && pass.a[8] > 0.0) {
+        float near = 0.0;
+        for (int side = 0; side < 6; ++side) {
+            vec3 at = middle;
+            at[side / 2] += (side & 1) == 0 ? 2.0 : -2.0;
+            near = max(near, mixedAt(velocityField, at).w);
+        }
+        confinement *= 1.0 + near * pass.a[8];
+    }
+    // What a vortex gains in a step stays below what the step itself smooths away: any
+    // strength is stable, a small one is as asked.
+    confinement /= 1.0 + confinement * pass.dt / MostGain;
+    for (int part = 0; part < 3; ++part) {
+        vec3 face = middle;
+        face[part] -= 0.5;
+        vec4 s = mixedAt(scalarField, face);
+        float push = part == 1 ? pass.a[0] * s.y - pass.a[1] * s.x : 0.0;
+        if (pass.a[2] > 0.0) {
+            // Towards the middle of the vortices, across their axis.
+            vec3 n = vec3(mixedAt(guessField, face + vec3(1, 0, 0)).w - mixedAt(guessField, face - vec3(1, 0, 0)).w,
+                          mixedAt(guessField, face + vec3(0, 1, 0)).w - mixedAt(guessField, face - vec3(0, 1, 0)).w,
+                          mixedAt(guessField, face + vec3(0, 0, 1)).w - mixedAt(guessField, face - vec3(0, 0, 1)).w);
+            if (dot(n, n) > 1e-12) {
+                push += confinement * pass.origin.w * cross(normalize(n), mixedAt(guessField, face).xyz)[part];
+            }
+        }
+        float there = clamp(s.x + s.y + s.z, 0.0, 1.0);
+        if (pass.a[3] > 0.0 && there > 0.0) {
+            push += there * pass.a[3] * turbulence(worldOf(face), pass.a[4], pass.time, 3)[part];
+        }
+        v[part] += pass.dt * push;
+        // The wind takes the smoke along within a second.
+        v[part] += there * (1.0 - exp(-pass.dt)) * (length(vec3(pass.a[5], pass.a[6], pass.a[7])) > 0.0 ? pass.a[5 + part] - v[part] : 0.0);
+        vec3 pushed = vec3(0.0);
+        vec3 along = vec3(0.0);
+        float response = 0.0;
+        for (int i = 0; i < int(pass.a[10]); ++i) {
+            addForce(forces[int(pass.a[9]) + i], FieldPlace(worldOf(face), velocityAt(face), s, pass.time), 1.0, pushed, response, along);
+        }
+        if (response * pass.dt > 1e-4) {
+            float rest = (pushed[part] + along[part]) / response;
+            v[part] = rest + (v[part] - rest) * exp(-response * pass.dt);
+        } else {
+            v[part] += (pushed[part] + along[part] - v[part] * response) * pass.dt;
+        }
+        for (int i = 0; i < pass.sourceCount; ++i) {
+            SourceRecord source = sources[pass.firstSource + i];
+            vec3 local;
+            float share = min(shareOf(source, worldOf(face), s, local), 1.0);
+            if (share > 0.0) {
+                vec3 own = mat3(source.world) / scaleOf(source.world) * source.velocity.xyz +
+                           ((source.world - source.before) * vec4(local, 1.0)).xyz / pass.frame;
+                v[part] = dot(own, own) > 0.0 ? mix(v[part], own[part], share) : v[part];
+            }
+        }
+        if (pass.obstacles > 0) {
+            vec3 behind = middle;
+            behind[part] -= 1.0;
+            int solid = solidAt(middle);
+            solid = solid < 0 ? solidAt(behind) : solid;
+            if (solid >= 0) {
+                v[part] = speedOf(colliders[solid], worldOf(face))[part];
+            } else {
+                // Along a wall beside it the flow sticks as much as that says.
+                for (int side = 0; side < 4; ++side) {
+                    ivec3 q = p;
+                    q[(part + 1 + side / 2) % 3] += (side & 1) == 0 ? 1 : -1;
+                    int beside = wasSolid(q) ? solidAt(vec3(q) + 0.5) : -1;
+                    if (beside >= 0 && colliders[beside].surface.y > 0.0) {
+                        v[part] = mix(v[part], speedOf(colliders[beside], worldOf(face))[part], min(colliders[beside].surface.y, 1.0));
+                    }
+                }
+            }
+        }
+        if (part == 1 && p.y == 0 && pass.closedFloor != 0) {
+            v.y = 0.0;
+        }
+    }
+    imageStore(outField, spot, vec4(clamp(v, -1000.0, 1000.0), pass.obstacles > 0 && solidAt(middle) >= 0 ? 1.0 : 0.0));
+}
+#endif
+
+#if defined(FX_DIVERGE) || defined(FX_PRESS) || defined(FX_PROJECT)
+bool isSolid(ivec3 p) {
+    return walled(p) || (pass.obstacles > 0 && all(greaterThanEqual(p, ivec3(0))) && all(lessThan(p, pass.size.xyz)) &&
+                         valueAt(velocityField, p).w > 0.5);
+}
+// The outermost cells are open air: no pressure, the flow leaves and comes as it is.
+// Also those next to bricks that are not there.
+bool isRim(ivec3 p) {
+    if (any(lessThan(p, ivec3(1, pass.closedFloor != 0 ? 0 : 1, 1))) || any(greaterThanEqual(p, pass.size.xyz - 1))) {
+        return true;
+    }
+    ivec3 local = p & 7;
+    for (int part = 0; part < 3; ++part) {
+        ivec3 q = p;
+        q[part] += local[part] == 0 ? -1 : local[part] == 7 ? 1 : 0;
+        if (q != p && q[part] >= 0 && slotOf(q) <= 0) {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
+
+#ifdef FX_DIVERGE
+// How far it is from the back of a front to a place, all of it 8/15 on each side.
+float passedBy(float x) {
+    x = clamp(x, -1.0, 1.0);
+    float q = x * x;
+    return x * (1.0 - q * (2.0 / 3.0 - 0.2 * q));
+}
+// The speed of the air in a front, the mean of this step: also one that crosses many
+// cells in it leaves none out.
+vec3 frontAt(SourceRecord s, vec3 world) {
+    vec3 way = world - s.world[3].xyz;
+    float r = length(way);
+    float width = max(s.shape.y, 1.5 * pass.origin.w); // as fine as the grid can hold
+    float from = max((pass.time - s.amounts.x) * s.amounts.y, 0.0);
+    float until = (pass.time + pass.dt - s.amounts.x) * s.amounts.y;
+    if (until <= 0.0 || r < 1e-6 || r >= until + width || r <= from - width || r >= s.shape.z) {
+        return vec3(0.0);
+    }
+    float share = passedBy((r - from) / width) - passedBy((r - until) / width);
+    float fades = 1.0 - r / s.shape.z;
+    return way / r * s.shape.x * fades * fades * share * width / (pass.dt * s.amounts.y);
+}
+void main() {
+    ivec3 p;
+    ivec3 spot;
+    if (!cellOf(p, spot)) {
+        return;
+    }
+    float sum = 0.0;
+    if (!isRim(p) && !isSolid(p)) {
+        vec3 low = texelFetch(velocityField, spot, 0).xyz;
+        for (int part = 0; part < 3; ++part) {
+            ivec3 next = p;
+            next[part] += 1;
+            sum += texelFetch(velocityField, spotBeside(p, spot, next), 0)[part] - low[part];
+        }
+        for (int i = 0; i < pass.sourceCount; ++i) { // a blast: there comes to be more air
+            SourceRecord s = sources[pass.firstSource + i];
+            if (s.shape.w == 3.0) { // with these sources the projection leaves just that flow
+                vec3 low = worldOf(vec3(p));
+                for (int part = 0; part < 3; ++part) {
+                    vec3 face = low + 0.5 * pass.origin.w;
+                    face[part] = low[part];
+                    float before = frontAt(s, face)[part];
+                    face[part] += pass.origin.w;
+                    sum -= frontAt(s, face)[part] - before;
+                }
+                continue;
+            }
+            float expansion = intBitsToFloat(s.kind.y);
+            vec3 local;
+            if (expansion != 0.0) {
+                sum -= shareOf(s, worldOf(vec3(p) + 0.5), texelFetch(scalarField, spot, 0), local) * expansion * pass.origin.w;
+            }
+        }
+    }
+    imageStore(divergence, spot, vec4(sum));
+}
+#endif
+
+#ifdef FX_PRESS
+void main() {
+    ivec3 p;
+    ivec3 spot;
+    if (!cellOf(p, spot) || ((p.x + p.y + p.z) & 1) != pass.size.w || isSolid(p)) {
+        return;
+    }
+    if (isRim(p)) { // it may not have been one before
+        imageStore(pressure, spot, vec4(0.0));
+        return;
+    }
+    float sum = 0.0;
+    float sides = 0.0;
+    for (int part = 0; part < 3; ++part) {
+        for (int way = -1; way <= 1; way += 2) {
+            ivec3 q = p;
+            q[part] += way;
+            if (isSolid(q)) {
+                continue; // a wall pushes back with what is here
+            }
+            sides += 1.0;
+            sum += imageLoad(pressure, spotBeside(p, spot, q)).x;
+        }
+    }
+    if (sides == 0.0) {
+        return;
+    }
+    float old = imageLoad(pressure, spot).x;
+    float wanted = (sum - imageLoad(divergence, spot).x) / sides;
+    imageStore(pressure, spot, vec4(mix(old, wanted, pass.a[0])));
+}
+#endif
+
+#ifdef FX_PROJECT
+void main() {
+    ivec3 p;
+    ivec3 spot;
+    if (!cellOf(p, spot)) {
+        return;
+    }
+    vec4 v = texelFetch(velocityField, spot, 0);
+    float here = imageLoad(pressure, spot).x;
+    bool solid = isSolid(p);
+    for (int part = 0; part < 3; ++part) {
+        ivec3 q = p;
+        q[part] -= 1;
+        if (q[part] < 0 || solid || isSolid(q)) {
+            continue; // the face belongs to the rim or to the wall
+        }
+        v[part] -= here - imageLoad(pressure, spotBeside(p, spot, q)).x;
+    }
+    imageStore(outField, spot, v);
+}
+#endif
+
+#ifdef FX_LIGHT
+// Not of bricks: into a picture of any resolution over the box round all of them.
+// a: absorption by density 1 (1 / m), the first light, slices of a slab, cells of a step.
+// The lights are the sources: `velocity` is the way to one (w 0) or its place (w 1), in
+// cells. Four to a slab of the picture, a channel each.
+void main() {
+    int first = int(pass.a[1]);
+    ivec3 size = ivec3(imageSize(outField).xy, int(pass.a[2]));
+    ivec3 p = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(p, size))) {
+        return;
+    }
+    vec3 low = vec3(bricks.head.low.xyz * Brick);
+    vec3 high = vec3(bricks.head.high.xyz * Brick);
+    vec3 at = low + (vec3(p) + 0.5) / vec3(size) * (high - low);
+    vec4 reaches = vec4(1.0);
+    for (int l = 0; l < 4 && first + l < pass.sourceCount && bricks.head.used > 0u; ++l) {
+        vec4 light = sources[pass.firstSource + first + l].velocity;
+        vec3 way = light.w > 0.5 ? light.xyz - at : light.xyz; // cells
+        float whole = light.w > 0.5 ? length(way) : 1e9;
+        way = normalize(way);
+        way = mix(way, vec3(1e-6), lessThan(abs(way), vec3(1e-6)));
+        vec3 inv = 1.0 / way;
+        vec3 far = max((low - at) * inv, (high - at) * inv);
+        float end = min(min(far.x, min(far.y, far.z)), whole);
+        float most = 10.0 / max(pass.a[0] * pass.origin.w, 1e-9); // nothing gets through more
+        float sum = 0.0;
+        float t = 0.0;
+        for (int i = 0; i < 4096 && t < end && sum < most; ++i) {
+            vec3 here = at + way * t;
+            if (!isSeen(table, clamp(ivec3(floor(here + sign(way) * 1e-3)), ivec3(0), pass.size.xyz - 1))) {
+                t += pastBrick(here, way, inv);
+                continue;
+            }
+            float along = min(pass.a[3], end - t);
+            sum += mixedAt(scalarField, here + way * 0.5 * along).x * along;
+            t += along;
+        }
+        reaches[l] = exp(-sum * pass.a[0] * pass.origin.w);
+    }
+    imageStore(outField, p + ivec3(0, 0, first / 4 * size.z), reaches);
+}
+#endif

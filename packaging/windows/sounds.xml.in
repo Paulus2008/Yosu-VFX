@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Package>
+    <DisplayName>Sound library</DisplayName>
+    <DisplayName xml:lang="de">Soundbibliothek</DisplayName>
+    <Description>239 sound effects and pieces of music for the page Audio. Everything else works without them. To add them later, uninstall the program and run this setup again.</Description>
+    <Description xml:lang="de">239 Soundeffekte und Musikstücke für die Seite Audio. Alles andere funktioniert auch ohne sie. Zum späteren Hinzufügen das Programm deinstallieren und dieses Setup erneut ausführen.</Description>
+    <Version>@PROJECT_VERSION@</Version>
+    <ReleaseDate>@FX_RELEASE_DATE@</ReleaseDate>
+    <Dependencies>com.yosuvfx.app</Dependencies>
+    <Script>sounds.qs</Script>
+    <Default>script</Default>
+    <RequiresAdminRights>false</RequiresAdminRights>
+</Package>

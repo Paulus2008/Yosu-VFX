@@ -1,0 +1,342 @@
+#version 450
+
+// Export frame pipeline on the GPU, in two passes over one float image:
+//
+//   pass 0  working image (decoded YUV source, input encoding)
+//           -> stage 0 (input -> working colour space)
+//   pass 2  the same for image sources: unpacks the uploaded RGBA8 / RGBA16 /
+//           RGBA32F pixels into the working image first (uploads at the
+//           source depth instead of 16 bytes per pixel)
+//   (working-space effects run between the passes as their own compute
+//    dispatches: working_effects.comp, VulkanEffectProcessor)
+//   pass 1  working image -> fit into the output frame (area filter when
+//           shrinking, bilinear when enlarging; premultiplied, so
+//           transparent pixels do not bleed) -> stage 1 LUT (working ->
+//           display/view or target colour space) -> quantize to 8 / 16 bit
+//           or keep 32-bit float -> output buffer (read back by the host)
+//
+// The LUTs are interpolated here (tetrahedral, from a float storage buffer)
+// instead of by the texture unit: hardware trilinear filtering keeps only
+// ~8 bits of the fractional position, too coarse for 10..16-bit exports.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, rgba32f) uniform image2D workingImage;
+
+layout(set = 0, binding = 1, std430) readonly buffer ColorLuts {
+    float values[];
+} luts;
+
+layout(set = 0, binding = 2, std430) writeonly buffer OutputFrame {
+    uint words[];
+} outputFrame;
+
+// Image sources as uploaded (pass 2): RGBA8, RGBA16 or RGBA32F, straight alpha.
+layout(set = 0, binding = 3, std430) readonly buffer InputFrame {
+    uint words[];
+} inputFrame;
+
+layout(push_constant) uniform ExportParameters {
+    int pass;
+    int sourceWidth;
+    int sourceHeight;
+    int outputWidth;
+    int outputHeight;
+    int contentX;
+    int contentY;
+    int contentWidth;
+    int contentHeight;
+    // 1: keep alpha; areas outside the picture are transparent; 2: and colours
+    // times alpha; 3: numbers, no colours: the nearest pixel as it is
+    int alphaOutput;
+    int outputBits;    // 8, 16 or 32 (float)
+    int lutSize;
+    int mode0;         // stage 0 shaper: 0 bypass, 1 linear, 2 log2
+    int mode1;         // stage 1 shaper
+    int offset0;       // first float of each stage's lattice in `luts`
+    int offset1;
+    float minimum0;
+    float maximum0;
+    float minimum1;
+    float maximum1;
+    int inputBits;     // pass 2: 8, 16 or 32 (float) bits per input channel
+    // The legalizer (SignalLimiter), 0 = none. The baked LUTs hold it already.
+    int limitMode;
+    int limitTransfer;
+    float limitCeiling;
+    float limitKnee;
+} parameters;
+
+// --- Colour LUT stage ---------------------------------------------------------
+
+vec3 shape(vec3 value, int mode, float minimum, float maximum) {
+    vec3 coordinate;
+    if (mode == 2) {
+        coordinate = (log2(max(value, vec3(exp2(minimum)))) - minimum) / (maximum - minimum);
+    } else {
+        coordinate = (value - minimum) / (maximum - minimum);
+    }
+    return clamp(coordinate, 0.0, 1.0);
+}
+
+vec3 latticePoint(int offset, ivec3 index) {
+    int n = parameters.lutSize;
+    int base = offset + 3 * (index.r + n * (index.g + n * index.b));
+    return vec3(luts.values[base], luts.values[base + 1], luts.values[base + 2]);
+}
+
+// Tetrahedral interpolation (as OpenColorIO's CPU path): exact on the
+// lattice diagonal (greys) and smoother than trilinear between points.
+vec3 sampleStage(vec3 value, int mode, int offset, float minimum, float maximum) {
+    if (mode == 0) {
+        return value;
+    }
+    int n = parameters.lutSize;
+    vec3 position = shape(value, mode, minimum, maximum) * float(n - 1);
+    ivec3 i0 = min(ivec3(floor(position)), ivec3(n - 2));
+    vec3 f = position - vec3(i0);
+    vec3 c000 = latticePoint(offset, i0);
+    vec3 c111 = latticePoint(offset, i0 + ivec3(1));
+    if (f.r > f.g) {
+        if (f.g > f.b) {
+            return (1.0 - f.r) * c000 + (f.r - f.g) * latticePoint(offset, i0 + ivec3(1, 0, 0)) +
+                   (f.g - f.b) * latticePoint(offset, i0 + ivec3(1, 1, 0)) + f.b * c111;
+        }
+        if (f.r > f.b) {
+            return (1.0 - f.r) * c000 + (f.r - f.b) * latticePoint(offset, i0 + ivec3(1, 0, 0)) +
+                   (f.b - f.g) * latticePoint(offset, i0 + ivec3(1, 0, 1)) + f.g * c111;
+        }
+        return (1.0 - f.b) * c000 + (f.b - f.r) * latticePoint(offset, i0 + ivec3(0, 0, 1)) +
+               (f.r - f.g) * latticePoint(offset, i0 + ivec3(1, 0, 1)) + f.g * c111;
+    }
+    if (f.b > f.g) {
+        return (1.0 - f.b) * c000 + (f.b - f.g) * latticePoint(offset, i0 + ivec3(0, 0, 1)) +
+               (f.g - f.r) * latticePoint(offset, i0 + ivec3(0, 1, 1)) + f.r * c111;
+    }
+    if (f.b > f.r) {
+        return (1.0 - f.g) * c000 + (f.g - f.b) * latticePoint(offset, i0 + ivec3(0, 1, 0)) +
+               (f.b - f.r) * latticePoint(offset, i0 + ivec3(0, 1, 1)) + f.r * c111;
+    }
+    return (1.0 - f.g) * c000 + (f.g - f.r) * latticePoint(offset, i0 + ivec3(0, 1, 0)) +
+           (f.r - f.b) * latticePoint(offset, i0 + ivec3(1, 1, 0)) + f.b * c111;
+}
+
+// The two colour stages. With FX_OCIO_STAGES the host inserts
+// OpenColorIO's own GPU shader (exact, e.g. the analytic ACES 2.0 output
+// transform) at the marker below and compiles at run time; the LUT stages
+// above are the precompiled fallback.
+#ifdef FX_OCIO_STAGES
+// FX_SIGNAL_SOURCE
+
+const vec3 Luma709 = vec3(0.2126, 0.7152, 0.0722);
+
+vec3 rolledOff(vec3 value, float knee, float limit) {
+    return mix(knee + (limit - knee) * (1.0 - exp(-(value - knee) / (limit - knee))), value, lessThanEqual(value, vec3(knee)));
+}
+
+// Towards the grey of its light (what is above 0) until no channel is below 0.
+vec3 insideGamut(vec3 v, vec3 weights) {
+    float grey = dot(max(v, 0.0), weights);
+    if (grey <= 0.0) {
+        return vec3(0.0);
+    }
+    float outside = (grey - min(v.r, min(v.g, v.b))) / grey; // 1 = on the edge
+    return outside > 0.9 ? grey + (v - grey) * rolledOff(vec3(outside), 0.9, 1.0).x / outside : v;
+}
+
+// As SignalLimiter::apply(). The matrices are written in rows: v * M.
+vec3 limited(vec3 value) {
+    if (parameters.limitMode == 0) {
+        return value;
+    }
+    value = clamp(mix(value, vec3(0.0), isnan(value)), -65504.0, 65504.0); // infinitely bright is white, not black
+    int gamut = parameters.limitMode & 3;
+    if (gamut == 1) {
+        value = insideGamut(value, (parameters.limitMode & 4) != 0 ? vec3(0.2627, 0.6780, 0.0593) : Luma709);
+    } else {
+        bool wide = gamut == 2; // Rec.2020, else P3
+        mat3 from = wide ? mat3(1.6604910, -0.5876411, -0.0728499, -0.1245505, 1.1328999, -0.0083494, -0.0181508, -0.1005789, 1.1187297)
+                         : mat3(1.2249402, -0.2249402, 0.0, -0.0420570, 1.0420570, 0.0, -0.0196376, -0.0786361, 1.0982736);
+        mat3 to = wide ? mat3(0.6274039, 0.3292830, 0.0433131, 0.0690973, 0.9195404, 0.0113623, 0.0163914, 0.0880133, 0.8955953)
+                       : mat3(0.8224621, 0.1775380, 0.0, 0.0331941, 0.9668058, 0.0, 0.0170827, 0.0723974, 0.9105199);
+        value = insideGamut(decodeSignal(value, parameters.limitTransfer) * from, Luma709) * to;
+        value = encodeSignal(max(value, 0.0), parameters.limitTransfer);
+    }
+    float highest = max(value.r, max(value.g, value.b));
+    if (highest > parameters.limitKnee) {
+        value *= rolledOff(vec3(highest), parameters.limitKnee, parameters.limitCeiling).x / highest;
+    }
+    return clamp(value, 0.0, parameters.limitCeiling);
+}
+
+// FX_OCIO_SOURCE
+vec3 toWorking(vec3 value) {
+    return fxOcioToWorking(vec4(value, 1.0)).rgb;
+}
+vec3 toOutput(vec3 value) {
+    return limited(fxOcioToOutput(vec4(value, 1.0)).rgb);
+}
+#else
+vec3 toWorking(vec3 value) {
+    return sampleStage(value, parameters.mode0, parameters.offset0,
+                       parameters.minimum0, parameters.maximum0);
+}
+vec3 toOutput(vec3 value) {
+    return sampleStage(value, parameters.mode1, parameters.offset1,
+                       parameters.minimum1, parameters.maximum1);
+}
+#endif
+
+// --- Resampling ---------------------------------------------------------------
+
+const int MaximumTaps = 34;
+
+// Source taps of one output pixel along one axis: an area (box) filter over
+// the pixel's footprint when shrinking, linear interpolation when enlarging.
+int axisTaps(int outputIndex, float scale, int sourceSize,
+             out int first, out float weights[MaximumTaps]) {
+    if (scale <= 1.0) {
+        float position = (float(outputIndex) + 0.5) * scale - 0.5;
+        float base = floor(position);
+        float fraction = position - base;
+        first = int(base);
+        weights[0] = 1.0 - fraction;
+        weights[1] = fraction;
+        return 2;
+    }
+    float start = float(outputIndex) * scale;
+    float end = start + scale;
+    first = int(floor(start));
+    int count = min(int(ceil(end)) - first, MaximumTaps);
+    for (int tap = 0; tap < count; ++tap) {
+        float left = max(start, float(first + tap));
+        float right = min(end, float(first + tap + 1));
+        weights[tap] = max(right - left, 0.0);
+    }
+    return count;
+}
+
+vec4 resample(int contentX, int contentY) {
+    vec2 scale = vec2(parameters.sourceWidth, parameters.sourceHeight) /
+                 vec2(parameters.contentWidth, parameters.contentHeight);
+    int firstX;
+    int firstY;
+    float weightsX[MaximumTaps];
+    float weightsY[MaximumTaps];
+    int countX = axisTaps(contentX, scale.x, parameters.sourceWidth, firstX, weightsX);
+    int countY = axisTaps(contentY, scale.y, parameters.sourceHeight, firstY, weightsY);
+    // Premultiplied accumulation: colour of transparent pixels does not bleed.
+    vec4 sum = vec4(0.0);
+    float weightSum = 0.0;
+    for (int ty = 0; ty < countY; ++ty) {
+        int y = clamp(firstY + ty, 0, parameters.sourceHeight - 1);
+        for (int tx = 0; tx < countX; ++tx) {
+            float weight = weightsX[tx] * weightsY[ty];
+            if (weight <= 0.0) {
+                continue;
+            }
+            int x = clamp(firstX + tx, 0, parameters.sourceWidth - 1);
+            vec4 texel = imageLoad(workingImage, ivec2(x, y));
+            sum += weight * vec4(texel.rgb * texel.a, texel.a);
+            weightSum += weight;
+        }
+    }
+    if (weightSum <= 0.0) {
+        return vec4(0.0);
+    }
+    // Premultiplied result.
+    return sum / weightSum;
+}
+
+// --- Output -------------------------------------------------------------------
+
+void store(int x, int y, vec4 color) {
+    int pixel = y * parameters.outputWidth + x;
+    if (parameters.outputBits == 32) {
+        outputFrame.words[pixel * 4] = floatBitsToUint(color.r);
+        outputFrame.words[pixel * 4 + 1] = floatBitsToUint(color.g);
+        outputFrame.words[pixel * 4 + 2] = floatBitsToUint(color.b);
+        outputFrame.words[pixel * 4 + 3] = floatBitsToUint(color.a);
+        return;
+    }
+    // Integer outputs saturate here, at the final quantization only.
+    if (parameters.outputBits == 16) {
+        uvec4 value = uvec4(round(clamp(color, 0.0, 1.0) * 65535.0));
+        outputFrame.words[pixel * 2] = value.r | (value.g << 16);
+        outputFrame.words[pixel * 2 + 1] = value.b | (value.a << 16);
+        return;
+    }
+    uvec4 value = uvec4(round(clamp(color, 0.0, 1.0) * 255.0));
+    outputFrame.words[pixel] = value.r | (value.g << 8) | (value.b << 16) | (value.a << 24);
+}
+
+// One pixel of an uploaded image source (pass 2), in the input encoding.
+vec4 unpackInput(int pixel) {
+    if (parameters.inputBits == 8) {
+        return unpackUnorm4x8(inputFrame.words[pixel]);
+    }
+    if (parameters.inputBits == 16) {
+        return vec4(unpackUnorm2x16(inputFrame.words[pixel * 2]),
+                    unpackUnorm2x16(inputFrame.words[pixel * 2 + 1]));
+    }
+    int base = pixel * 4;
+    return uintBitsToFloat(uvec4(inputFrame.words[base], inputFrame.words[base + 1],
+                                 inputFrame.words[base + 2], inputFrame.words[base + 3]));
+}
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+
+    if (parameters.pass == 0 || parameters.pass == 2) {
+        if (x >= parameters.sourceWidth || y >= parameters.sourceHeight) {
+            return;
+        }
+        vec4 texel;
+        if (parameters.pass == 2) {
+            texel = unpackInput(y * parameters.sourceWidth + x);
+        } else {
+            texel = imageLoad(workingImage, ivec2(x, y));
+        }
+        if (parameters.mode0 != 0) {
+            texel.rgb = toWorking(texel.rgb);
+        }
+        imageStore(workingImage, ivec2(x, y), texel);
+        return;
+    }
+
+    if (x >= parameters.outputWidth || y >= parameters.outputHeight) {
+        return;
+    }
+    int contentX = x - parameters.contentX;
+    int contentY = y - parameters.contentY;
+    if (parameters.alphaOutput == 3) {
+        vec4 value = vec4(0.0);
+        if (contentX >= 0 && contentX < parameters.contentWidth && contentY >= 0 && contentY < parameters.contentHeight) {
+            value = imageLoad(workingImage, ivec2((2 * contentX + 1) * parameters.sourceWidth / (2 * parameters.contentWidth),
+                                                  (2 * contentY + 1) * parameters.sourceHeight / (2 * parameters.contentHeight)));
+        }
+        store(x, y, value);
+        return;
+    }
+    // Outside the picture: black in the working space (then through the
+    // output transform, like the picture), transparent with alpha.
+    vec4 color = vec4(0.0, 0.0, 0.0, parameters.alphaOutput != 0 ? 0.0 : 1.0);
+    if (contentX >= 0 && contentX < parameters.contentWidth &&
+        contentY >= 0 && contentY < parameters.contentHeight) {
+        vec4 premultiplied = resample(contentX, contentY);
+        if (parameters.alphaOutput != 0) {
+            // Straight alpha in the output file.
+            color = premultiplied.a > 0.0
+                ? vec4(premultiplied.rgb / premultiplied.a, premultiplied.a) : vec4(0.0);
+        } else {
+            // Opaque output: the picture over black, as the CPU compositor.
+            color = vec4(premultiplied.rgb, 1.0);
+        }
+    }
+    color.rgb = toOutput(color.rgb);
+    if (parameters.alphaOutput == 2) {
+        color.rgb *= color.a;
+    }
+    store(x, y, color);
+}

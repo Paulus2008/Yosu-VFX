@@ -1,0 +1,11 @@
+* text=auto
+*.sh text eol=lf
+*.diff binary
+*.patch binary
+*.flac binary
+*.sofa binary
+*.aaf binary
+*.bin binary
+*.ico binary
+*.icns binary
+*.png binary

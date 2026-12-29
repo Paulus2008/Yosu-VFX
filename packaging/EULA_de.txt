@@ -1,0 +1,30 @@
+YOSU VFX 1.1 - LIZENZ, NUTZUNGSBEDINGUNGEN UND HAFTUNGSAUSSCHLUSS
+
+Yosu VFX ist ein freies Open-Source-Projekt in einer frühen Phase. Es kostet nichts, der Quelltext ist offen, und es wächst noch: Funktionen können sich ändern, unvollständig sein oder Fehler enthalten. Probieren Sie es mit Kopien Ihrer Arbeit aus, bevor Sie sich darauf verlassen.
+
+1. Frei und quelloffen
+Yosu VFX steht unter der MIT-Lizenz (Datei "LICENSE" im Ordner "licenses"). Sie dürfen es privat und gewerblich nutzen, kopieren, verändern und weitergeben, kostenlos, solange der Urheber- und Lizenzhinweis dabeibleibt. Was Sie damit herstellen, gehört Ihnen.
+
+2. Keine Gewährleistung
+Das Programm wird so bereitgestellt, wie es ist. Soweit gesetzlich zulässig, ist jede Gewährleistung ausgeschlossen, ausdrücklich wie stillschweigend, insbesondere für die Eignung zu einem bestimmten Zweck und für einen unterbrechungs- und fehlerfreien Betrieb.
+
+3. Haftung
+Soweit gesetzlich zulässig, haften die Hersteller nicht für unmittelbare oder mittelbare Schäden, für den Verlust von Daten, Projekten, Arbeitszeit oder Gewinn und nicht für versäumte Termine, die aus der Nutzung des Programms oder aus der Unmöglichkeit der Nutzung entstehen. Das gilt nicht bei Vorsatz und grober Fahrlässigkeit, bei der Verletzung von Leben, Körper oder Gesundheit, für ausdrücklich übernommene Garantien und nicht für die Haftung nach dem Produkthaftungsgesetz. Bei der leicht fahrlässigen Verletzung wesentlicher Vertragspflichten ist die Haftung auf den vorhersehbaren, typischen Schaden begrenzt. Weitergehende zwingende Rechte bleiben unberührt.
+
+4. Datensicherung
+Für Sicherungskopien Ihrer Projekte und der Originalmedien sind Sie selbst verantwortlich. Speichern Sie regelmäßig, bewahren Sie mindestens eine Kopie an einem anderen Ort auf und prüfen Sie Exporte, bevor Sie etwas löschen, aus dem sie entstanden sind.
+
+5. Grafiktreiber
+Das Programm braucht eine Grafikkarte mit aktuellem Treiber für Vulkan 1.3 (macOS: Metal). Veraltete oder fehlerhafte Treiber können zu falschen Bildern, Abstürzen und zum Verlust nicht gespeicherter Arbeit führen.
+
+6. Sendevorgaben und Ablieferung
+Scopes, Legalizer, Lautheitsnormierung, Untertitel und Atmos-Master (ADM BWF) helfen Ihnen, die Vorgaben von Sendern und Plattformen einzuhalten. Ob eine Datei sie erfüllt, müssen Sie vor der Ablieferung selbst prüfen.
+
+7. Patente auf Codecs
+Das Kodieren und Dekodieren von H.264, HEVC und anderen Formaten kann Lizenzen Dritter erfordern, vor allem bei gewerblicher Verbreitung. Sie zu erwerben ist Ihre Sache.
+
+8. Bibliotheken Dritter
+Das Programm enthält Bibliotheken Dritter unter deren eigenen Lizenzen, darunter Qt und FFmpeg unter der GNU LGPL. Die Texte liegen im Ordner "licenses" und im Programm unter Help > About & Licenses. Für diese Bibliotheken gehen ihre Lizenzen diesen Bedingungen vor. Sie dürfen die LGPL-Bibliotheken durch eigene Fassungen ersetzen und das Programm zu diesem Zweck und zur Fehlersuche an solchen Änderungen zurückentwickeln.
+
+9. Dauer
+Die MIT-Lizenz gilt ohne zeitliche Begrenzung. Sie können das Programm jederzeit entfernen; Ihre Projekte bleiben, wo sie sind.

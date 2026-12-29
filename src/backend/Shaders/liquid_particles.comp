@@ -1,0 +1,299 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// The particles of a liquid (Simulation/liquid.glsl). A place is `Gone` until the step
+// has closed the holes.
+//
+//   FX_MASK     which eighths (or more) of a cell hold one, and how many it has; the
+//               blocks they are in
+//   FX_DRIVE    those within a source that pours go as it says
+//   FX_SCATTER  their momentum to the faces round them, how near they are to the cells
+//   FX_SPREAD   out of the crowd (`coefficient` has the ways)
+//   FX_GATHER   what the step did to the flow, back to them; they move, some leave
+//   FX_HOLES    places of gone ones, and those that move there
+//   FX_MOVE     into the holes
+//   FX_ARGUMENTS  how many workgroups that makes
+
+#ifdef FX_ARGUMENTS
+layout(local_size_x = 1) in;
+#else
+layout(local_size_x = 256) in;
+#endif
+
+#include "Simulation/liquid.glsl"
+
+#ifdef FX_ARGUMENTS
+// `number`: 0 the count is right again after some were added, 1 the holes, 2 they are
+// closed; 3 before and 4 after a narrow band is weighed: how much the cells below it
+// shrink, so that there is as much as was poured. a: particles a cell
+void rows(int at, uint count) {
+    uint groups = (count + 255u) / 256u;
+    head[at] = min(groups, 256u);
+    head[at + 1] = (groups + 255u) / 256u;
+    head[at + 2] = 1u;
+}
+void main() {
+    if (pass.number == 0) {
+        head[ParticleCount] = min(head[ParticleCount], uint(pass.size.w));
+        head[Dead] = head[Holes] = head[Movers] = 0u;
+        rows(ParticleArguments, head[ParticleCount]);
+        putHead(LastStep, pass.dt);
+    } else if (pass.number == 1) {
+        rows(HoleArguments, head[Holes]);
+    } else if (pass.number == 2) {
+        head[ParticleCount] -= head[Dead];
+    } else if (pass.number == 3) {
+        head[Held] = head[Deep] = 0u;
+    } else {
+        if (hasSea()) { // its sides keep it as full as the sea is
+            head[Poured] = head[Held];
+        }
+        float excess = float(int(head[Held] - head[Poured])) / (float(max(head[Deep], 1u)) * pass.a[0]);
+        putHead(Shrinking, clamp(0.25 * excess, -0.05, 0.05));
+    }
+}
+#endif
+
+#ifdef FX_MASK
+// a: eighths of an edge (2 = eight in a cell).
+void main() {
+    uint i;
+    if (!listedParticle(gl_WorkGroupID, gl_LocalInvocationID.x, i)) {
+        return;
+    }
+    vec3 at = placeOf(i);
+    ivec3 p = clamp(ivec3(floor(at)), ivec3(0), pass.inner.xyz - 1);
+    if (pass.number == 1) {
+        blocks[marksAt() + blockAt(p / 8)] = 1u;
+        return;
+    }
+    int edge = int(pass.a[0]);
+    ivec3 sub = clamp(ivec3((at - vec3(p)) * float(edge)), ivec3(0), ivec3(edge - 1));
+    atomicAdd(work[cellAt(p) + 6 * cells()], 1);
+    atomicOr(work[cellAt(p) + 7 * cells()], 1 << (sub.x + edge * (sub.y + edge * sub.z)));
+}
+#endif
+
+#ifdef FX_DRIVE
+// a: as in FX_EMIT
+void main() {
+    uint i;
+    if (!listedParticle(gl_WorkGroupID, gl_LocalInvocationID.x, i)) {
+        return;
+    }
+    EmitterRecord e = emitters[int(pass.a[4])];
+    vec3 local;
+    if (sourceDistance(e, placeOf(i), local) < 0.0) {
+        putSpeed(i, sourceSpeed(e, local) - vec3(pass.a[1], pass.a[2], pass.a[3]));
+        putAffine(i, mat3(0.0));
+    }
+}
+#endif
+
+#ifdef FX_SCATTER
+void main() {
+    uint i;
+    if (!listedParticle(gl_WorkGroupID, gl_LocalInvocationID.x, i)) {
+        return;
+    }
+    vec3 at = placeOf(i);
+    float unit = pass.dt / pass.origin.w * MomentumUnit;
+    vec3 v = speedOf(i);
+    mat3 c = affineOf(i);
+    int n = cells();
+    for (int part = 0; part < 3; ++part) {
+        vec3 q = at - faceShift(part);
+        ivec3 b = ivec3(floor(q));
+        vec3 t = q - vec3(b);
+        for (int k = 0; k < 8; ++k) {
+            ivec3 o = ivec3(k & 1, (k >> 1) & 1, k >> 2);
+            ivec3 p = b + o;
+            if (!isInside(p)) {
+                continue;
+            }
+            vec3 w = mix(1.0 - t, t, vec3(o));
+            float weight = w.x * w.y * w.z;
+            vec3 off = vec3(o) - t;
+            float value = v[part] + c[0][part] * off.x + c[1][part] * off.y + c[2][part] * off.z;
+            value = clamp(value * unit, -MostCells * MomentumUnit, MostCells * MomentumUnit);
+            int to = cellAt(p) + part * n;
+            atomicAdd(work[to], int(round(weight * value)));
+            atomicAdd(work[to + 3 * n], int(round(weight * WeightUnit)));
+        }
+    }
+    vec3 r = at - 0.5;
+    ivec3 low = ivec3(floor(r));
+    r -= vec3(low);
+    for (int k = 0; k < 8; ++k) { // how many there are; a wall counts like more of the same
+        ivec3 o = ivec3(k & 1, (k >> 1) & 1, k >> 2);
+        vec3 w = mix(1.0 - r, r, vec3(o));
+        atomicAdd(work[cellAt(clamp(low + o, ivec3(0), pass.inner.xyz - 1)) + 7 * n], int(round(w.x * w.y * w.z * WeightUnit)));
+    }
+    ivec3 own = ivec3(floor(at));
+    for (int k = 0; k < 27; ++k) {
+        ivec3 p = own + ivec3(k % 3, k / 3 % 3, k / 9) - 1;
+        if (isInside(p)) {
+            atomicMin(work[cellAt(p) + 6 * n], int(round((distance(vec3(p) + 0.5, at) - ParticleRadius) * LevelUnit)));
+        }
+    }
+}
+#endif
+
+#ifdef FX_SPREAD
+float wayFace(int part, ivec3 p) {
+    if (!isInside(p)) return 0.0;
+    return coefficient[cellAt(p) + part * cells()];
+}
+void main() {
+    uint i;
+    if (!listedParticle(gl_WorkGroupID, gl_LocalInvocationID.x, i)) {
+        return;
+    }
+    vec3 at = placeOf(i);
+    vec3 way = vec3(0.0);
+    for (int part = 0; part < 3; ++part) {
+        vec3 q = at - faceShift(part);
+        ivec3 b = ivec3(floor(q));
+        vec3 t = q - vec3(b);
+        for (int k = 0; k < 8; ++k) {
+            ivec3 o = ivec3(k & 1, (k >> 1) & 1, k >> 2);
+            vec3 w = mix(1.0 - t, t, vec3(o));
+            way[part] += w.x * w.y * w.z * wayFace(part, b + o);
+        }
+    }
+    way = clamp(way, -1.5, 1.5);
+    if (any(isnan(way))) {
+        return;
+    }
+    vec3 to = clamp(at + way, vec3(0.01), vec3(pass.inner.xyz) - 0.01);
+    if (pass.range.w > 0) {
+        float d = solidOf(to);
+        to += solidNormal(to) * max(0.05 - d, 0.0);
+    }
+    putPlace(i, to);
+}
+#endif
+
+#ifdef FX_GATHER
+// a: how much of the old speed stays (FLIP), the rest is that of the grid (PIC);
+// particles a cell
+vec3 limited(vec3 way) { // cells
+    float l = length(way);
+    return l > MostCells ? way * (MostCells / l) : way;
+}
+void main() {
+    uint i;
+    if (!listedParticle(gl_WorkGroupID, gl_LocalInvocationID.x, i)) {
+        return;
+    }
+    vec3 at = placeOf(i);
+    vec3 now;
+    vec3 then;
+    mat3 change;
+    gatherFlow(at, now, then, change);
+    vec3 v = mix(now, speedOf(i) + now - then, pass.a[0]);
+    putAffine(i, change);
+
+    // Along the flow (Runge-Kutta, third order, after Ralston).
+    float cellsPerSpeed = pass.dt / pass.origin.w;
+    vec3 k2 = flowOf(at + 0.5 * cellsPerSpeed * now);
+    vec3 k3 = flowOf(at + 0.75 * cellsPerSpeed * k2);
+    vec3 to = at + limited(cellsPerSpeed * (now * 2.0 + k2 * 3.0 + k3 * 4.0) / 9.0);
+
+    if (pass.range.w > 0) {
+        // Not through a thin wall: on the way in steps of half a cell at most.
+        vec3 way = to - at;
+        int steps = clamp(int(ceil(length(way) * 2.0)), 1, 15);
+        vec3 p = at;
+        for (int s = 0; s < steps; ++s) {
+            p += way / float(steps);
+            float d = solidOf(p);
+            if (d < 0.05) {
+                vec3 n = solidNormal(p);
+                p += n * (0.05 - d);
+                vec3 speed;
+                float friction;
+                nearestCollider(worldOf(p), speed, friction);
+                vec3 rest = v - speed;
+                float into = dot(rest, n);
+                if (into < 0.0) {
+                    v -= into * n;
+                }
+            }
+        }
+        to = p;
+    }
+    bool gone = any(isnan(to)) || any(isnan(v));
+    bool left = false;
+    for (int part = 0; part < 3; ++part) {
+        float end = float(pass.inner[part]);
+        const float Skin = 0.01;
+        if (hasSea() && (part != 1 || to[part] < 1.0)) { // into the sea, which brings as much
+            left = left || to[part] < Skin || to[part] > end - Skin;
+        } else if (to[part] < Skin && isClosed(part, false)) {
+            to[part] = Skin;
+            v[part] = max(v[part], 0.0);
+        } else if (to[part] > end - Skin && isClosed(part, true)) {
+            to[part] = end - Skin;
+            v[part] = min(v[part], 0.0);
+        }
+        left = left || to[part] < 1.0 - (isClosed(part, false) ? 1.0 : 0.0) || to[part] > end - (isClosed(part, true) ? 0.0 : 1.0);
+    }
+    if (left && !gone) {
+        atomicAdd(head[Poured], 0xFFFFFFFFu); // one less
+        gone = true;
+    }
+    if (hasSea() && !gone && fromSides(to) < SeaRim) { // there it is no higher than the sea
+        vec3 world = worldOf(to);
+        ivec3 p = clamp(ivec3(floor(at)), ivec3(0), pass.inner.xyz - 1);
+        float full = float(work[cellAt(p) + 7 * cells()]) / (WeightUnit * pass.a[1]); // what crowds there leaves too
+        if (world.y > seaHeight(world.xz, pass.origin.w) + 0.25 * pass.origin.w || randomOf(uint(pass.number), i, 0u) * full > 1.0) {
+            atomicAdd(head[Poured], 0xFFFFFFFFu);
+            gone = true;
+        }
+    }
+    // Deep down the grid alone goes on.
+    gone = gone || (pass.band > 0.0 && levelOf(at) < -(pass.band + 1.0));
+    if (gone) {
+        atomicAdd(head[Dead], 1u);
+        to = vec3(Gone);
+    }
+    putPlace(i, to);
+    putSpeed(i, v);
+}
+#endif
+
+#if defined(FX_HOLES) || defined(FX_MOVE)
+// The lists lie in `work`: half of it each.
+int moversAt() { return 4 * cells(); }
+#endif
+
+#ifdef FX_HOLES
+void main() {
+    uint i;
+    if (!listedParticle(gl_WorkGroupID, gl_LocalInvocationID.x, i)) {
+        return;
+    }
+    bool gone = placeOf(i).x == Gone;
+    bool stays = i < head[ParticleCount] - head[Dead];
+    if (gone && stays) {
+        work[atomicAdd(head[Holes], 1u)] = int(i);
+    } else if (!gone && !stays) {
+        work[moversAt() + int(atomicAdd(head[Movers], 1u))] = int(i);
+    }
+}
+#endif
+
+#ifdef FX_MOVE
+void main() {
+    uint n = (gl_WorkGroupID.y * 256u + gl_WorkGroupID.x) * 256u + gl_LocalInvocationID.x;
+    if (n >= head[Holes]) {
+        return;
+    }
+    uint to = uint(work[n]);
+    uint from = uint(work[moversAt() + int(n)]);
+    for (uint s = 0u; s < ParticleWords; ++s) {
+        words[to + s * uint(pass.size.w)] = words[from + s * uint(pass.size.w)];
+    }
+}
+#endif

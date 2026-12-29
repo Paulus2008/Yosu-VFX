@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Yosu VFX: user guide</title>
+<style>
+body{font-family:'Segoe UI',Arial,sans-serif;line-height:1.5;margin:0 auto;padding:24px;max-width:860px;color:#1c2026;background:#fff}
+h1{margin-bottom:4px}h2{margin-top:36px;border-bottom:1px solid #cfd5de;padding-bottom:4px}
+code,b.key{font-family:Consolas,monospace;background:#eef1f5;padding:1px 5px;border-radius:3px;font-weight:normal}
+nav a{margin-right:14px}
+@media(prefers-color-scheme:dark){body{background:#1b1e23;color:#dfe3e8}h2{border-color:#3a414c}code,b.key{background:#2b3038}a{color:#7ab8f5}}
+</style></head><body>
+<h1>Yosu VFX</h1>
+<p>From the first import to the delivered file. All keys: <a href="Shortcuts.html">Keyboard shortcuts</a>.</p>
+<nav><a href="#start">Start</a><a href="#edit">Edit</a><a href="#effects">Effects</a><a href="#scene">3D and simulations</a>
+<a href="#track">Tracking</a><a href="#color">Color</a><a href="#audio">Audio</a><a href="#export">Export</a><a href="#scripts">Scripts</a><a href="#help">When something is wrong</a></nav>
+
+<h2 id="start">Start</h2>
+<ul>
+<li><b>Help &gt; Play Studio Demo</b> plays a short show that is a project of ordinary clips and nodes. Any key or a click ends it; then open its clips and change them.</li>
+<li>The program needs a graphics card with a current driver (Windows: Vulkan 1.3; macOS: Metal).</li>
+<li><b>File &gt; Import Media</b> (<b class="key">Ctrl+I</b>) brings pictures, video, sound and numbered EXR sequences into the media bin. Drag them from there onto the timeline.</li>
+<li>Set the resolution, the frame rate and the color management under <b>Edit &gt; Settings</b> before you begin; clips are fitted to them.</li>
+<li>Projects are <code>.yosuvfx</code> files. They hold the edit and paths to the media, not the media itself: back up both.</li>
+<li>While you work, the project is saved to a safe place every minute (<b>Edit &gt; Settings &gt; Saving</b>). After a crash the next start offers it. <b>File &gt; Restore Version</b> opens one of the last 50.</li>
+<li>The bar at the bottom changes between the pages.</li>
+</ul>
+
+<h2 id="edit">Edit</h2>
+<ul>
+<li><b class="key">Space</b> plays, <b class="key">J</b> <b class="key">K</b> <b class="key">L</b> shuttle, the arrow keys step by one frame.</li>
+<li><b class="key">I</b> and <b class="key">O</b> mark a range in the source viewer; <b class="key">F9</b> inserts it, <b class="key">F10</b> overwrites, <b class="key">F11</b> replaces the clip under the playhead.</li>
+<li><b class="key">C</b> cuts at the playhead, <b class="key">T</b> turns on the trim tool, <b class="key">N</b> snapping.</li>
+<li>Transitions, titles and templates are in the Effects page of the left panel: drag them onto a cut or a track.</li>
+<li><b class="key">M</b> sets a marker, <b class="key">Shift+M</b> edits it.</li>
+<li>Select several clips with <b class="key">Ctrl</b>+click or <b class="key">Shift</b>+click, by drawing a frame around them, or all from here on with <b class="key">Y</b>. They move, copy (<b class="key">Ctrl+C</b>), paste (<b class="key">Ctrl+V</b>) and delete together. <b class="key">Alt+V</b> gives them the look, effects, grade or fades of the copied clip.</li>
+<li>A project can hold several timelines: the tabs above the timeline. <b>+</b> makes one; right-click a tab to duplicate, rename or delete it. Each has its own format, mix and undo.</li>
+<li>Click a transition and press <b class="key">Delete</b> to remove it; the clips stay. <b>Timeline &gt; Pack Selected Clips Sequentially</b> closes the gaps between the selected clips.</li>
+<li>With several clips selected, the inspector changes all of them.</li>
+<li><b>File &gt; Import Timeline...</b> and <b>Export Timeline...</b> exchange the cut with other programs as EDL, AAF, FCPXML or OpenTimelineIO. What a format cannot hold is listed at the end.</li>
+<li><b>File &gt; Conform Timeline...</b> reads a cut and finds the camera originals by path, timecode, reel and name. Where several files fit, you decide.</li>
+</ul>
+
+<h2 id="multicam">Multicam</h2>
+<ul>
+<li>Select the recordings of one event in the media bin, right-click, <b>Create Multicam...</b> They are laid together by timecode, by their sound, by a marker, or by the beginning of the files.</li>
+<li><b>Add to Timeline</b> in the Multicam panel places the first angle with the sound you chose.</li>
+<li>Play, and press <b class="key">1</b> to <b class="key">9</b> or click a picture: the timeline cuts to that angle. <b class="key">Alt</b>+click changes the whole clip. The sound stays.</li>
+<li>The keys work while the panel is open (<b>Window &gt; Multicam</b>) and a multicam clip is at the playhead.</li>
+</ul>
+
+<h2 id="effects">Effects</h2>
+<ul>
+<li>Every clip has its own node graph. <b class="key">Tab</b> in the graph searches all nodes; <b class="key">F</b> shows the whole graph.</li>
+<li>Pictures run from the source to the output. The yellow port of a node takes a mask.</li>
+<li>Nearly every value can be animated: set a key, move the playhead, change the value. The curve editor shapes the movement in between.</li>
+<li>Roto, paint, keying, matting, warps, optical flow and deep compositing are nodes like all others and run on the graphics card in 32 bit float.</li>
+<li><b>Cryptomatte</b> makes a matte from the ids in an EXR file: turn on <b>Pick Object</b> and click objects in the viewer, <b class="key">Shift</b>+click for more.</li>
+<li>OpenFX plugins on this computer appear in the node library under OpenFX. <b>View &gt; OpenFX Plugins...</b> says why one does not run.</li>
+</ul>
+
+<h2 id="scene">3D and simulations</h2>
+<ul>
+<li>Meshes, text, cameras, lights and materials are nodes that lead into <b>Render 3D</b>. OBJ files are read, USD files with the free USD add-on (unpack it into the program folder).</li>
+<li>For soft light, glass and light that bounces, set <b>Renderer</b> of Render 3D to <b>Path Tracing</b>. The picture appears at once and becomes finer; more <b>Samples per Pixel</b> mean less noise and more time. Particles, smoke and fire are traced as well.</li>
+<li>Particles, smoke, liquids, sand, cloth, ropes and rigid bodies are computed frame after frame. <b>Bake</b> them before you jump about in the timeline or export; the export offers it as well.</li>
+<li><b class="key">Ctrl+G</b> puts the selected nodes into a <b>VFX Subnet</b>; double-click opens it. Drop a wire on its <b>+</b> for another port, and bake it to play heavy graphs in real time.</li>
+<li>For water, open a <b>Simulation Subnet</b> and wire <b>LiquidSource</b>, <b>LiquidSolver</b>, <b>LiquidSurfaceMesher</b> and <b>Sim Output</b>. A smaller <b>Particle Separation</b> gives finer detail and takes more memory and time. <b>WhitewaterEmitter</b> after the solver adds spray, foam and bubbles.</li>
+<li>To see several systems work together, drag a template of <b>Coupled Simulations</b> onto a video track and double click its Simulation Subnet.</li>
+<li>Rigid bodies are moved by what they touch: wire the <b>RBD Solver</b> into the port <b>Rigid Bodies</b> of a volume, liquid, sand or deformer solver.</li>
+<li>For cloth, ropes and soft bodies wire <b>Deformable</b>, <b>DeformerPin</b>, <b>XPBDDeformerSolver</b> and <b>Sim Output</b>. Raise <b>Substeps</b> if something heavy stretches them.</li>
+<li><b>FieldExpression</b> writes a force as a formula, <b>PaintField</b> paints it: select the node and drag in the 3D view. Both go into the <b>Field</b> port of a force or a source.</li>
+<li><b>Export...</b> in the panel of the Simulation Subnet writes a bake as OpenVDB (.vdb) or, for liquids, cloth, ropes and soft bodies, as Alembic meshes (.abc).</li>
+</ul>
+
+<h2 id="track">Tracking</h2>
+<ul>
+<li><b>Point and planar trackers</b> follow a spot or a surface. Link their result to a transform, a corner pin or a mask.</li>
+<li><b>Camera Tracker</b> finds the movement of the real camera. Cover moving people and objects with a mask first and look at the solve error before you build on it.</li>
+</ul>
+
+<h2 id="color">Color</h2>
+<ul>
+<li>Pictures are converted from their input color space to the working space and from there to the display. Choose the right input space first, then grade.</li>
+<li>The Color page has wheels, curves, windows, qualifiers and scopes. The legalizer holds the signal within the limits of your delivery.</li>
+<li>The diamond at the bottom sets a key for the open tool; from then on every change makes one at the playhead.</li>
+<li>On a screen that is set to HDR, <b>View &gt; HDR on HDR Screens</b> shows PQ and HLG at their real brightness.</li>
+<li><b>View &gt; Video Output...</b> sends the picture of the viewer over NDI; the software of the maker has to be installed. <b>View &gt; Control Surfaces...</b> connects Mackie Control and Tangent panels.</li>
+</ul>
+
+<h2 id="audio">Audio</h2>
+<ul>
+<li>The mixer has volume, pan and processing for every track, and loudness meters after EBU R128.</li>
+<li>Arm an audio track to record. Use headphones when input monitoring is on. macOS asks once for access to the microphone.</li>
+<li><b>Sounds</b> on the Audio page has effects and music: click to listen, drag onto an audio track. Each piece of music loops and also comes as drums, bass, synths and strings. Without the sound library, which is a choice in the setup, this page is not there; to add it, uninstall the program and run the setup again. The search field takes words in English or German and forgives typing errors; it also knows <code>loop</code>, <code>oneshot</code>, <code>&lt;3s</code>, <code>120bpm</code> and <code>-rain</code> (without). Enter plays the marked sound.</li>
+<li>Tracks can be placed in space (surround up to 7.1.2 and 9.1, or binaural for headphones) and exported as an ADM BWF master.</li>
+</ul>
+
+<h2 id="export">Export</h2>
+<ul>
+<li><b>Save in parts</b> keeps finished parts beside the file until it is complete. An export that stopped (canceled, a crash, no power) goes on after the last one when you start it again; after an error it goes on by itself. Choose how many parts, or leave it on Automatic. <b>Edit &gt; Settings &gt; Memory</b> says how often a part is saved and how much RAM the caches may take meanwhile.</li>
+<li>If the graphics driver crashes, Yosu shows pictures from the CPU, waits for the driver and goes on by itself, exports and simulations too. After as many tries as <b>Try at most</b> in <b>Edit &gt; Settings &gt; Memory</b> says, it stops and shows a warning with the cause.</li>
+<li>What is transparent becomes black, in the viewer and in formats without alpha. ProRes 4444, FFV1 and EXR can keep the alpha.</li>
+<li><b class="key">Ctrl+Shift+E</b> exports video, <b class="key">Ctrl+Alt+E</b> sound alone. Before it starts, missing media, gaps and simulations without a bake are listed; double click a line to go there.</li>
+<li>H.264, HEVC and AV1 use the encoder of the graphics card where there is one. ProRes, FFV1 and picture sequences are for further work and archives.</li>
+<li>Look at the finished file in full before you deliver it or delete anything it was made from.</li>
+</ul>
+
+<h2 id="scripts">Scripts</h2>
+<ul>
+<li><b>Scripts &gt; Script Console</b> runs Python (3.8 or later, installed on this computer): try <code>yosu.project().timeline.clips</code>. Examples are in the same menu.</li>
+<li>Every change of a script can be undone. A script can do all that you can do on this computer: run only those you trust.</li>
+</ul>
+
+<h2 id="help">When something is wrong</h2>
+<ul>
+<li><b>Playback stutters:</b> lower the viewer resolution or make proxies. The export is always at full quality.</li>
+<li><b>No HEVC in the export:</b> HEVC needs an encoder in the graphics hardware. Update the driver, or use H.264, AV1 or ProRes.</li>
+<li><b>Black viewer or a crash at the start:</b> install the current driver from the maker of the graphics card.</li>
+<li><b>Media offline:</b> the file was moved or renamed. <b>File &gt; Find Missing Media...</b> looks through a folder and finds all of them at once.</li>
+<li><b>The program crashed:</b> <b>Help &gt; Crash Reports...</b> shows what happened. Reports stay on this computer; send one only if you want to.</li>
+</ul>
+<p>Licenses of all parts: <b>Help &gt; About &amp; Licenses</b>, or the folder <code>licenses</code>.</p>
+</body></html>

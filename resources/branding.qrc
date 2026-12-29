@@ -1,0 +1,49 @@
+<RCC>
+  <qresource prefix="/brand">
+    <file alias="yosu-vfx-logo.svg">../assets/branding/yosu-vfx-logo.svg</file>
+    <file alias="YosuVFX.ico">../assets/branding/YosuVFX.ico</file>
+  </qresource>
+  <qresource prefix="/timeline/tools">
+    <file alias="magnet.svg">../src/frontend/App/Timeline/Tools/Icons/magnet.svg</file>
+    <file alias="link.svg">../src/frontend/App/Timeline/Tools/Icons/link.svg</file>
+    <file alias="scissors.svg">../src/frontend/App/Timeline/Tools/Icons/scissors.svg</file>
+  </qresource>
+  <!-- Pages of the bottom page bar, effect categories and panel buttons. -->
+  <qresource prefix="/workspace">
+    <file alias="search.svg">../src/frontend/App/Workspace/Icons/search.svg</file>
+    <file alias="add.svg">../src/frontend/App/Workspace/Icons/add.svg</file>
+    <file alias="category-blur.svg">../src/frontend/App/Workspace/Icons/category-blur.svg</file>
+    <file alias="category-color.svg">../src/frontend/App/Workspace/Icons/category-color.svg</file>
+    <file alias="category-overlay.svg">../src/frontend/App/Workspace/Icons/category-overlay.svg</file>
+    <file alias="category-stylize.svg">../src/frontend/App/Workspace/Icons/category-stylize.svg</file>
+    <file alias="category-composite.svg">../src/frontend/App/Workspace/Icons/category-composite.svg</file>
+    <file alias="category-transform.svg">../src/frontend/App/Workspace/Icons/category-transform.svg</file>
+    <file alias="category-key.svg">../src/frontend/App/Workspace/Icons/category-key.svg</file>
+    <file alias="category-mask.svg">../src/frontend/App/Workspace/Icons/category-mask.svg</file>
+    <file alias="category-motion.svg">../src/frontend/App/Workspace/Icons/category-motion.svg</file>
+    <file alias="category-scene3d.svg">../src/frontend/App/Workspace/Icons/category-scene3d.svg</file>
+    <file alias="category-deep.svg">../src/frontend/App/Workspace/Icons/category-deep.svg</file>
+    <file alias="category-plugin.svg">../src/frontend/App/Workspace/Icons/category-plugin.svg</file>
+    <file alias="category-simulation.svg">../src/frontend/App/Workspace/Icons/category-simulation.svg</file>
+    <file alias="category-transition.svg">../src/frontend/App/Workspace/Icons/category-transition.svg</file>
+    <file alias="category-text.svg">../src/frontend/App/Workspace/Icons/category-text.svg</file>
+    <file alias="category-title.svg">../src/frontend/App/Workspace/Icons/category-title.svg</file>
+    <file alias="category-composition.svg">../src/frontend/App/Workspace/Icons/category-composition.svg</file>
+    <file alias="category-template.svg">../src/frontend/App/Workspace/Icons/category-template.svg</file>
+    <file alias="page-media.svg">../src/frontend/App/Workspace/Icons/page-media.svg</file>
+    <file alias="down.svg">../src/frontend/App/Workspace/Icons/down.svg</file>
+    <file alias="page-audio.svg">../src/frontend/App/Workspace/Icons/page-audio.svg</file>
+    <file alias="page-color.svg">../src/frontend/App/Workspace/Icons/page-color.svg</file>
+    <file alias="page-edit.svg">../src/frontend/App/Workspace/Icons/page-edit.svg</file>
+    <file alias="page-effects.svg">../src/frontend/App/Workspace/Icons/page-effects.svg</file>
+    <file alias="play.svg">../src/frontend/App/Workspace/Icons/play.svg</file>
+    <file alias="record.svg">../src/frontend/App/Workspace/Icons/record.svg</file>
+    <file alias="remove.svg">../src/frontend/App/Workspace/Icons/remove.svg</file>
+    <file alias="reset.svg">../src/frontend/App/Workspace/Icons/reset.svg</file>
+    <file alias="stop.svg">../src/frontend/App/Workspace/Icons/stop.svg</file>
+    <file alias="chevron-down.svg">../src/frontend/App/Workspace/Icons/chevron-down.svg</file>
+    <file alias="chevron-up.svg">../src/frontend/App/Workspace/Icons/chevron-up.svg</file>
+    <file alias="check.svg">../src/frontend/App/Workspace/Icons/check.svg</file>
+    <file alias="up.svg">../src/frontend/App/Workspace/Icons/up.svg</file>
+  </qresource>
+</RCC>

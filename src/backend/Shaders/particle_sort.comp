@@ -1,0 +1,205 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// The discs front to back: those hidden behind something opaque drop out, the others are
+// sorted by distance, four bits a pass from the lowest on (a stable radix sort, so equal
+// distances stay in the order of the list).
+//   FX_TILES    the farthest opaque depth of every tile of the picture (FX_MULTISAMPLE)
+//   FX_KEYS     distance of each disc; a hidden one gets none
+//   FX_COUNT    how many of a workgroup have each digit
+//   FX_SUM      where those of each begin, digit by digit
+//   FX_SCATTER  each to its place
+
+#ifdef FX_TILES
+layout(local_size_x = 8, local_size_y = 8) in;
+#else
+layout(local_size_x = 256) in;
+#endif
+
+#include "Scene3D/splats.glsl"
+
+layout(std430, set = 0, binding = 0) readonly buffer Looks { ParticleLook looks[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Simulations { SimulationRecord simulations[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Splats { Splat splats[]; };
+layout(std430, set = 0, binding = 3) buffer Counters { uint counters[]; };
+layout(std430, set = 0, binding = 4) buffer From { uvec2 from[]; }; // distance, splat
+layout(std430, set = 0, binding = 5) buffer To { uvec2 to[]; };
+layout(std430, set = 0, binding = 6) buffer Table { uint table[]; }; // digits of the workgroups; for FX_TILES, FX_KEYS: tiles
+#ifdef FX_MULTISAMPLE
+layout(set = 0, binding = 7) uniform sampler2DMS opaqueDepth;
+#else
+layout(set = 0, binding = 7) uniform sampler2D opaqueDepth;
+#endif
+
+layout(push_constant) uniform Pass {
+    mat4 clip;    // of the camera
+    ivec2 size;   // pixels
+    ivec2 tiles;
+    uint capacity;
+    int shift;    // of the digit; samples for FX_TILES
+} pass;
+
+const int Tile = 8;
+const uint Hidden = 0xFFFFFFFFu;
+
+#if defined(FX_TILES)
+
+shared uint farthest;
+
+void main() {
+    if (gl_LocalInvocationIndex == 0u) {
+        farthest = 0xFFFFFFFFu;
+    }
+    barrier();
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (all(lessThan(pixel, pass.size))) {
+        float depth = 1.0;
+#ifdef FX_MULTISAMPLE
+        for (int s = 0; s < pass.shift; ++s) {
+            depth = min(depth, texelFetch(opaqueDepth, pixel, s).r);
+        }
+#else
+        depth = texelFetch(opaqueDepth, pixel, 0).r;
+#endif
+        atomicMin(farthest, floatBitsToUint(max(depth, 0.0)));
+    }
+    barrier();
+    if (gl_LocalInvocationIndex == 0u) {
+        table[gl_WorkGroupID.y * uint(pass.tiles.x) + gl_WorkGroupID.x] = farthest;
+    }
+}
+
+#elif defined(FX_KEYS)
+
+bool isHidden(vec4 clip, vec3 centre, float radius) {
+    vec4 x = vec4(pass.clip[0][0], pass.clip[1][0], pass.clip[2][0], pass.clip[3][0]);
+    vec4 y = vec4(pass.clip[0][1], pass.clip[1][1], pass.clip[2][1], pass.clip[3][1]);
+    vec4 z = vec4(pass.clip[0][2], pass.clip[1][2], pass.clip[2][2], pass.clip[3][2]);
+    vec4 w = vec4(pass.clip[0][3], pass.clip[1][3], pass.clip[2][3], pass.clip[3][3]);
+    float nearest = clip.w - radius * length(w.xyz);
+    if (nearest <= 0.0) {
+        return false;
+    }
+    // Reversed depth: near is large.
+    float depth = max((clip.z + radius * length(z.xyz)) / nearest, (clip.z - radius * length(z.xyz)) / nearest);
+    vec2 half_ = radius * vec2(length(x.xyz), length(y.xyz)) / nearest;
+    vec2 middle = clip.xy / clip.w;
+    vec2 low = ((middle - half_) * 0.5 + 0.5) * vec2(pass.size) - 2.0;
+    vec2 high = ((middle + half_) * 0.5 + 0.5) * vec2(pass.size) + 2.0;
+    ivec2 a = clamp(ivec2(floor(low)) / Tile, ivec2(0), pass.tiles - 1);
+    ivec2 b = clamp(ivec2(floor(high)) / Tile, ivec2(0), pass.tiles - 1);
+    if (any(greaterThan(b - a, ivec2(3)))) {
+        return false;
+    }
+    for (int j = a.y; j <= b.y; ++j) {
+        for (int i = a.x; i <= b.x; ++i) {
+            if (depth >= uintBitsToFloat(table[j * pass.tiles.x + i])) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= counters[1]) {
+        return;
+    }
+    uint splat = pass.capacity - 1u - index;
+    Splat s = splats[splat];
+    int simulation = looks[s.look].kind.z;
+    mat4 model = simulations[simulation].model;
+    vec3 centre = (model * vec4(s.position.xyz + s.velocity.xyz * simulations[simulation].time.y, 1.0)).xyz;
+    float t = s.position.w * float(LookSamples - 1);
+    int at = min(int(t), LookSamples - 2);
+    vec4 shape = looks[s.look].shape;
+    float size = mix(looks[s.look].form[at].x, looks[s.look].form[at + 1].x, t - float(at));
+    float radius = 0.5 * size * sizeOf(s.sizeSeed) * (1.0 + shape.x) * scaleOf(model) * 1.4143 + 0.5 * length(mat3(model) * s.velocity.xyz) * shape.y;
+    vec4 clip = pass.clip * vec4(centre, 1.0);
+    bool out_ = clip.w <= 0.0 || isHidden(clip, centre, radius);
+    from[index] = uvec2(out_ ? Hidden : floatBitsToUint(clip.w) >> 3u, splat);
+    if (!out_) {
+        atomicAdd(counters[2], 1u);
+    }
+}
+
+#elif defined(FX_SUM)
+
+shared uint sums[256];
+
+void main() {
+    // Once, before the first digit: what the later passes and the draw go over.
+    uint visible = counters[2];
+    uint all = ((pass.shift == 0 ? counters[1] : visible) + 255u) / 256u * 16u;
+    uint each = (all + 255u) / 256u;
+    uint i = gl_LocalInvocationID.x;
+    uint own = 0u;
+    for (uint g = i * each; g < min((i + 1u) * each, all); ++g) {
+        own += table[g];
+    }
+    sums[i] = own;
+    barrier();
+    for (uint span = 1u; span < 256u; span *= 2u) {
+        if ((i & span) != 0u) {
+            sums[i] += sums[(i & ~(span * 2u - 1u)) + span - 1u];
+        }
+        barrier();
+    }
+    uint before = sums[i] - own;
+    for (uint g = i * each; g < min((i + 1u) * each, all); ++g) {
+        uint here = table[g];
+        table[g] = before;
+        before += here;
+    }
+    if (i == 0u && pass.shift == 0) {
+        counters[13] = visible; // the draw, the dispatch
+        counters[20] = (visible + 255u) / 256u;
+    }
+}
+
+#else
+
+// For every invocation how many before it in the group have each digit, two to a word.
+shared uvec4 low[256];
+shared uvec4 high[256];
+
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    uint index = gl_GlobalInvocationID.x;
+    uint count = pass.shift == 0 ? counters[1] : counters[2];
+    uvec2 own = index < count ? from[index] : uvec2(Hidden, 0u);
+    uint digit = (own.x >> uint(pass.shift)) & 15u;
+    uint one = own.x == Hidden ? 0u : 1u << ((digit & 1u) * 16u);
+    uvec4 a = uvec4(0u);
+    uvec4 b = uvec4(0u);
+    if (digit < 8u) {
+        a[digit >> 1u] = one;
+    } else {
+        b[(digit - 8u) >> 1u] = one;
+    }
+    low[i] = a;
+    high[i] = b;
+    barrier();
+    for (uint span = 1u; span < 256u; span *= 2u) {
+        if ((i & span) != 0u) {
+            uint left = (i & ~(span * 2u - 1u)) + span - 1u;
+            low[i] += low[left];
+            high[i] += high[left];
+        }
+        barrier();
+    }
+    uint groups = (count + 255u) / 256u;
+#ifdef FX_COUNT
+    if (i < 16u) {
+        uint word = i < 8u ? low[255][i >> 1u] : high[255][(i - 8u) >> 1u];
+        table[i * groups + gl_WorkGroupID.x] = (word >> ((i & 1u) * 16u)) & 0xFFFFu;
+    }
+#else
+    if (own.x != Hidden) {
+        uint word = digit < 8u ? low[i][digit >> 1u] : high[i][(digit - 8u) >> 1u];
+        to[table[digit * groups + gl_WorkGroupID.x] + ((word >> ((digit & 1u) * 16u)) & 0xFFFFu) - 1u] = own;
+    }
+#endif
+}
+#endif

@@ -1,0 +1,147 @@
+#version 450
+
+// The export frame (RGBA, 16 bit per channel, from video_export.comp) in the
+// samples the encoder takes (ExportPixelLayout): YUV 4:2:0 / 4:2:2 / 4:4:4,
+// planar or with interleaved chroma, planar GBR, packed BGRA. This replaces
+// swscale on the CPU, which took longer per frame than all other steps.
+//
+// One invocation writes a block of 8 x 2 pixels: every sample group of a
+// block fills whole 32-bit words, so no two invocations share a word.
+//
+// Chroma is sited left (the default of H.264, HEVC and ProRes): 1 2 1 across
+// the columns, the mean of both rows for 4:2:0.
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer Frame {
+    uint words[]; // 2 per pixel
+} frame;
+layout(set = 0, binding = 1, std430) writeonly buffer Samples {
+    uint words[];
+} samples;
+
+layout(push_constant) uniform Pack {
+    int width;
+    int height;
+    int model;       // ExportPixelLayout::Model
+    int bits;
+    int sampleShift;
+    int chromaShiftX;
+    int chromaShiftY;
+    int interleaved;
+    ivec4 offset;    // of each plane in words
+    ivec4 stride;    // in words, 0 = no plane
+    float red;       // weights in Y' (VideoSignal::Weights), green has the rest
+    float blue;
+} pack;
+
+vec4 pixel(int x, int y) {
+    int at = (clamp(y, 0, pack.height - 1) * pack.width + clamp(x, 0, pack.width - 1)) * 2;
+    return vec4(unpackUnorm2x16(frame.words[at]), unpackUnorm2x16(frame.words[at + 1]));
+}
+
+uint code(float value) {
+    float maximum = float((1u << uint(pack.bits)) - 1u);
+    return uint(clamp(floor(value + 0.5), 0.0, maximum)) << uint(pack.sampleShift);
+}
+
+uint fullRange(float value) {
+    return code(value * float((1u << uint(pack.bits)) - 1u));
+}
+
+float luma(vec3 rgb) {
+    return dot(rgb, vec3(pack.red, 1.0 - pack.red - pack.blue, pack.blue));
+}
+
+uint lumaCode(vec3 rgb) {
+    return code((16.0 + 219.0 * luma(rgb)) * float(1 << (pack.bits - 8)));
+}
+
+uvec2 chromaCode(vec3 rgb) {
+    vec2 difference = (rgb.br - luma(rgb)) / (2.0 - 2.0 * vec2(pack.blue, pack.red));
+    vec2 value = (128.0 + 224.0 * difference) * float(1 << (pack.bits - 8));
+    return uvec2(code(value.x), code(value.y));
+}
+
+// Four neighbouring samples at sample column `x` of a row.
+void storeFour(int plane, int x, int row, uvec4 value) {
+    int at = pack.offset[plane] + row * pack.stride[plane];
+    if (pack.bits > 8) {
+        at += x / 2;
+        samples.words[at] = value.x | (value.y << 16);
+        samples.words[at + 1] = value.z | (value.w << 16);
+    } else {
+        samples.words[at + x / 4] = value.x | (value.y << 8) | (value.z << 16) | (value.w << 24);
+    }
+}
+
+// The chroma sample at column `x`, row `row` of the subsampled planes.
+uvec2 chromaSample(int x, int row) {
+    int left = x << pack.chromaShiftX;
+    int top = row << pack.chromaShiftY;
+    vec3 sum = vec3(0.0);
+    for (int y = top; y <= top + pack.chromaShiftY; ++y) {
+        sum += pack.chromaShiftX > 0
+            ? 0.25 * pixel(left - 1, y).rgb + 0.5 * pixel(left, y).rgb + 0.25 * pixel(left + 1, y).rgb
+            : pixel(left, y).rgb;
+    }
+    return chromaCode(sum / float(1 + pack.chromaShiftY));
+}
+
+void storeChroma(int x, int row) {
+    uvec2 a = chromaSample(x, row);
+    uvec2 b = chromaSample(x + 1, row);
+    uvec2 c = chromaSample(x + 2, row);
+    uvec2 d = chromaSample(x + 3, row);
+    if (pack.interleaved != 0) {
+        storeFour(1, x * 2, row, uvec4(a, b));
+        storeFour(1, x * 2 + 4, row, uvec4(c, d));
+    } else {
+        storeFour(1, x, row, uvec4(a.x, b.x, c.x, d.x));
+        storeFour(2, x, row, uvec4(a.y, b.y, c.y, d.y));
+    }
+}
+
+void main() {
+    ivec2 block = ivec2(gl_GlobalInvocationID.xy) * ivec2(8, 2);
+    if (block.x >= pack.width || block.y >= pack.height) {
+        return;
+    }
+    for (int y = block.y; y < min(block.y + 2, pack.height); ++y) {
+        for (int x = block.x; x < block.x + 8; x += 4) {
+            vec4 p[4] = vec4[4](pixel(x, y), pixel(x + 1, y), pixel(x + 2, y), pixel(x + 3, y));
+            if (pack.model == 2) {
+                int at = pack.offset[0] + y * pack.stride[0] + x;
+                for (int i = 0; i < 4; ++i) {
+                    if (x + i < pack.width) {
+                        samples.words[at + i] = packUnorm4x8(p[i].bgra);
+                    }
+                }
+                continue;
+            }
+            if (pack.model == 1) {
+                storeFour(0, x, y, uvec4(fullRange(p[0].g), fullRange(p[1].g), fullRange(p[2].g), fullRange(p[3].g)));
+                storeFour(1, x, y, uvec4(fullRange(p[0].b), fullRange(p[1].b), fullRange(p[2].b), fullRange(p[3].b)));
+                storeFour(2, x, y, uvec4(fullRange(p[0].r), fullRange(p[1].r), fullRange(p[2].r), fullRange(p[3].r)));
+            } else {
+                storeFour(0, x, y, uvec4(lumaCode(p[0].rgb), lumaCode(p[1].rgb), lumaCode(p[2].rgb), lumaCode(p[3].rgb)));
+            }
+            if (pack.stride[3] > 0) {
+                storeFour(3, x, y, uvec4(fullRange(p[0].a), fullRange(p[1].a), fullRange(p[2].a), fullRange(p[3].a)));
+            }
+        }
+    }
+    if (pack.model != 0) {
+        return;
+    }
+    int columns = 8 >> pack.chromaShiftX;
+    int rows = 2 >> pack.chromaShiftY;
+    for (int row = block.y >> pack.chromaShiftY; row < (block.y >> pack.chromaShiftY) + rows; ++row) {
+        if ((row << pack.chromaShiftY) >= pack.height) {
+            break;
+        }
+        for (int x = block.x >> pack.chromaShiftX; x < (block.x >> pack.chromaShiftX) + columns; x += 4) {
+            storeChroma(x, row);
+        }
+    }
+}

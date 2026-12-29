@@ -1,0 +1,697 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Deep pictures: any number of samples per pixel (Deep/DeepImage.h). `offsets`
+// says where the samples of a pixel begin; it comes from counting them and an
+// exclusive prefix sum over the counts. Every step is one variant of this shader
+// (DeepPasses.cpp):
+//
+//   FX_SCAN       counts -> offsets, 256 to a group, level by level
+//   FX_SCENE      what is opaque in a 3D render: counted, then added to the
+//                 samples of the see-through surfaces, each pixel sorted and what
+//                 covers only a part of it weighted (FX_MULTISAMPLE);
+//                 with FX_REACH how far one can see past it
+//   FX_PICTURE    a picture and its distances: one sample a pixel
+//   FX_PLACE      samples from another pixel (moved, another raster)
+//   FX_MERGE      A and B as one, front to back
+//   FX_MAP        every sample by itself: colour, colour of a picture, near and
+//                 far, held out by B
+//   FX_FLATTEN    the picture and the nearest distance
+//   FX_NUMBERS    one of the layers samples carry, of the nearest that has it
+//
+// Colours in the samples are premultiplied half floats, distances are metres.
+
+#ifdef FX_SCAN
+layout(local_size_x = 256) in;
+#else
+layout(local_size_x = 8, local_size_y = 8) in;
+#endif
+
+#include "Scene3D/numbers.glsl"
+#include "Scene3D/radiance.glsl"
+#include "Scene3D/straight.glsl"
+
+struct DeepSample {
+    uint rg;
+    uint ba;
+    float front;
+    float back;
+};
+
+layout(set = 0, binding = 0, std430) readonly buffer OffsetsA { uint offsetsA[]; };
+layout(set = 0, binding = 1, std430) readonly buffer SamplesA { DeepSample samplesA[]; };
+layout(set = 0, binding = 2, std430) readonly buffer OffsetsB { uint offsetsB[]; };
+layout(set = 0, binding = 3, std430) readonly buffer SamplesB { DeepSample samplesB[]; };
+layout(set = 0, binding = 4, std430) buffer Offsets { uint offsets[]; };
+layout(set = 0, binding = 5, std430) buffer Samples { DeepSample samples[]; };
+layout(set = 0, binding = 6, std430) readonly buffer Lattice { vec4 lattice[]; };
+layout(set = 0, binding = 7, std430) readonly buffer NumbersA { Numbers numbersA[]; };
+layout(set = 0, binding = 8, std430) readonly buffer NumbersB { Numbers numbersB[]; };
+layout(set = 0, binding = 9, std430) buffer NumbersOf { Numbers numbers[]; };
+#if !defined(FX_SCENE)
+layout(set = 0, binding = 10) uniform sampler2D pictureA;
+layout(set = 0, binding = 11) uniform sampler2D pictureB;
+#endif
+layout(set = 0, binding = 13, rgba32f) uniform writeonly image2D outPicture;
+layout(set = 0, binding = 14, rgba32f) uniform writeonly image2D outDepth;
+
+layout(push_constant) uniform Pass {
+    ivec2 size;
+    int mode;
+    int count;
+    int base;
+    int above;
+    int numbers; // which have them: 1 = A, 2 = B, 4 = the result
+    float values[18];
+} pass;
+
+const int NumbersInA = 1;
+const int NumbersInB = 2;
+const int NumbersOut = 4;
+const Numbers Unknown = Numbers(None, None, uint[3](None, None, None));
+
+// Of a picture of any size, for a pixel of ours.
+ivec2 texelOf(sampler2D picture, ivec2 at) {
+    ivec2 size = textureSize(picture, 0);
+    return min(ivec2((vec2(at) + 0.5) / vec2(pass.size) * vec2(size)), size - 1);
+}
+
+const float DeepFar = 1e30;
+const float Solid = 0.9999;
+
+vec4 colorOf(DeepSample s) {
+    return vec4(unpackHalf2x16(s.rg), unpackHalf2x16(s.ba));
+}
+DeepSample sampleOf(vec4 color, float front, float back) {
+    color = storable(color);
+    return DeepSample(packHalf2x16(color.rg), packHalf2x16(color.ba), front, back);
+}
+bool isVolume(float front, float back, float alpha) {
+    return back > front && alpha < Solid;
+}
+
+#ifdef FX_SCAN
+// count: entries of this level, from `base`; those of the next one, a sum per
+// group, from `above`.
+const int Sum = 0;    // the sums of the groups
+const int Spread = 1; // the sums before each group into its entries
+const int Top = 2;    // the only group there is
+const int Included = 4; // entries hold the sum with their own count, not before it
+
+shared uint sums[256];
+
+void main() {
+    uint group = gl_WorkGroupID.y * 32768u + gl_WorkGroupID.x;
+    uint base = uint(pass.base);
+    uint above = uint(pass.above);
+    uint i = gl_LocalInvocationID.x;
+    uint at = group * 256u + i;
+    uint own = at < uint(pass.count) ? offsets[base + at] : 0u;
+    sums[i] = own;
+    barrier();
+    for (uint span = 1u; span < 256u; span *= 2u) {
+        // Each half that follows gets the sum of the one before it.
+        if ((i & span) != 0u) {
+            sums[i] += sums[(i & ~(span * 2u - 1u)) + span - 1u];
+        }
+        barrier();
+    }
+    int step = pass.mode & 3;
+    if (step == Sum) {
+        if (i == 255u && group * 256u < uint(pass.count)) {
+            offsets[above + group] = sums[255];
+        }
+    } else if (at < uint(pass.count)) {
+        uint before = step == Top ? 0u : offsets[above + group];
+        offsets[base + at] = before + sums[i] - ((pass.mode & Included) != 0 ? 0u : own);
+    }
+}
+#else
+
+ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+uint slot = uint(pixel.y) * uint(pass.size.x) + uint(pixel.x);
+
+#ifdef FX_SCENE
+// The see-through surfaces were filled from the back of each pixel's samples, its
+// offset counting down (scene3d_mesh.frag); the first places are left for what is
+// opaque. Until the pixel is put together a surface says in `back` which of the taps of
+// the pixel it covers: -(1 + bits), 256 more if it is opaque.
+// count: taps of a pixel. values: the way to a pixel a metre deep: that of the first
+// one, then what a pixel to the right and one down add; the eye.
+#ifdef FX_MULTISAMPLE
+#define Tapped sampler2DMS
+#else
+#define Tapped sampler2D
+#endif
+layout(set = 0, binding = 10) uniform Tapped solidColor;
+layout(set = 0, binding = 11) uniform Tapped solidDistance;
+layout(set = 0, binding = 12) uniform Tapped solidNumbers; // normal (folded), velocity
+const uint Opaque = 256u;
+
+#ifdef FX_REACH
+// How far one can see: to the farthest tap, 0 = without end.
+void main() {
+    if (any(greaterThanEqual(pixel, pass.size))) {
+        return;
+    }
+    float reach = 0.0;
+    bool closed = true;
+    for (int tap = 0; tap < pass.count; ++tap) {
+        float z = texelFetch(solidDistance, pixel, tap).r;
+        closed = closed && z > 0.0;
+        reach = max(reach, z);
+    }
+    imageStore(outPicture, pixel, vec4(closed ? reach : 0.0));
+}
+#else
+// Taps with the same distance, but for a little, are one surface.
+int groupCount = 0;
+uint groupTaps[8];
+float groupFront[8];
+void findGroups() {
+    float z[8];
+    uint left = 0u;
+    for (int tap = 0; tap < pass.count; ++tap) {
+        z[tap] = texelFetch(solidDistance, pixel, tap).r;
+        left |= z[tap] > 0.0 ? 1u << tap : 0u;
+    }
+    while (left != 0u) {
+        float nearest = DeepFar;
+        for (int tap = 0; tap < pass.count; ++tap) {
+            nearest = (left & (1u << tap)) != 0u ? min(nearest, z[tap]) : nearest;
+        }
+        uint same = 0u;
+        for (int tap = 0; tap < pass.count; ++tap) {
+            same |= (left & (1u << tap)) != 0u && z[tap] <= nearest * 1.002 ? 1u << tap : 0u;
+        }
+        groupTaps[groupCount] = same;
+        groupFront[groupCount++] = nearest;
+        left &= ~same;
+    }
+}
+
+bool before(DeepSample a, DeepSample b) { // a total order: the GPU adds in any
+    return a.front != b.front ? a.front < b.front : a.rg != b.rg ? a.rg < b.rg : a.ba != b.ba ? a.ba < b.ba : a.back < b.back;
+}
+
+void main() {
+    if (any(greaterThanEqual(pixel, pass.size))) {
+        return;
+    }
+    bool numbered = (pass.numbers & NumbersOut) != 0;
+    if (pass.mode < 2) {
+        findGroups();
+        if (pass.mode == 0) {
+            offsets[slot] += uint(groupCount);
+            return;
+        }
+        uint first = offsets[slot] - uint(groupCount);
+        offsets[slot] = first;
+        for (int g = 0; g < groupCount; ++g) {
+            vec4 color = vec4(0.0);
+            for (int tap = 0; tap < pass.count; ++tap) {
+                color += (groupTaps[g] & (1u << tap)) != 0u ? texelFetch(solidColor, pixel, tap) : vec4(0.0);
+            }
+            samples[first + uint(g)] = sampleOf(color / float(bitCount(groupTaps[g])), groupFront[g], -float(1u + groupTaps[g] + Opaque));
+            if (numbered) {
+                vec4 own = texelFetch(solidNumbers, pixel, findLSB(groupTaps[g]));
+                numbers[first + uint(g)] = Numbers(packedNormal(own.xy), packHalf2x16(own.zw), Unknown.position);
+            }
+        }
+        return;
+    }
+    uint first = offsets[slot];
+    uint count = offsets[slot + 1u] - first;
+    uint gap = 1u;
+    while (gap < count / 3u) {
+        gap = gap * 3u + 1u;
+    }
+    for (; gap > 0u; gap /= 3u) {
+        for (uint i = gap; i < count; ++i) {
+            DeepSample moving = samples[first + i];
+            Numbers along = numbered ? numbers[first + i] : Unknown;
+            uint to = i;
+            while (to >= gap && before(moving, samples[first + to - gap])) {
+                samples[first + to] = samples[first + to - gap];
+                if (numbered) {
+                    numbers[first + to] = numbers[first + to - gap];
+                }
+                to -= gap;
+            }
+            samples[first + to] = moving;
+            if (numbered) {
+                numbers[first + to] = along;
+            }
+        }
+    }
+    // A sample covers what the ones in front let through of the whole pixel. One that
+    // covers a share of the taps gets the alpha with which all together come out as if
+    // each tap had been looked through by itself.
+    float through[8] = float[8](1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0);
+    vec3 way = vec3(pass.values[0], pass.values[1], pass.values[2]) + float(pixel.x) * vec3(pass.values[3], pass.values[4], pass.values[5]) +
+               float(pixel.y) * vec3(pass.values[6], pass.values[7], pass.values[8]);
+    for (uint i = first; i < first + count; ++i) {
+        DeepSample s = samples[i];
+        if (numbered && s.front < DeepFar) {
+            vec3 at = vec3(pass.values[9], pass.values[10], pass.values[11]) + s.front * way;
+            numbers[i].position = uint[3](floatBitsToUint(at.x), floatBitsToUint(at.y), floatBitsToUint(at.z));
+        }
+        if (s.back >= 0.0) { // a volume: the same for all taps
+            continue;
+        }
+        uint code = uint(-s.back) - 1u; // bits of taps there are not say nothing
+        vec4 color = colorOf(s);
+        float open = 0.0;
+        float seen = 0.0;
+        for (int tap = 0; tap < pass.count; ++tap) {
+            open += through[tap];
+            if ((code & (1u << tap)) != 0u) {
+                seen += through[tap];
+                through[tap] *= 1.0 - color.a;
+            }
+        }
+        samples[i] = sampleOf(open > 0.0 ? color * (seen / open) : vec4(0.0), s.front, s.front);
+    }
+}
+#endif
+#endif
+
+#ifdef FX_PICTURE
+// values: offset, thickness.
+void main() {
+    if (any(greaterThanEqual(pixel, pass.size))) {
+        return;
+    }
+    vec4 color = texelFetch(pictureA, texelOf(pictureA, pixel), 0);
+    if (pass.mode == 0) {
+        offsets[slot] = color.a > 0.0 ? 1u : 0u;
+        return;
+    }
+    if (color.a > 0.0) {
+        vec4 distance = texelFetch(pictureB, texelOf(pictureB, pixel), 0);
+        float z = distance.a > 0.0 ? distance.r : 0.0;
+        z = z > 0.0 ? max(z + pass.values[0], 0.0) : DeepFar; // no distance: behind everything
+        float alpha = min(color.a, 1.0);
+        samples[offsets[slot]] = sampleOf(vec4(color.rgb * alpha, alpha), z, z < DeepFar ? z + pass.values[1] : z);
+    }
+}
+#endif
+
+#ifdef FX_PLACE
+// values: pixels of A per pixel (2), the first one (2), scale and offset of the
+// distance, of the motion. A has count x base pixels. above: pictureA says where to look
+// (u, v up), after the move.
+//
+// A pixel lies over several of A, each of which fills a share of it. Their samples go
+// into one row by distance, with alphas that make them come out as the mean of the
+// pixels of A: flat pictures and deep ones are filtered alike.
+const int Most = 25; // pixels of A in one
+uint next[Most];
+uint end[Most];
+float share[Most];
+float through[Most]; // what the samples so far let through in it
+int parts = 0;
+
+void take(ivec2 from, float weight) {
+    if (weight <= 1e-4 || any(lessThan(from, ivec2(0))) || from.x >= pass.count || from.y >= pass.base || parts == Most) {
+        return;
+    }
+    uint there = uint(from.y) * uint(pass.count) + uint(from.x);
+    if (offsetsA[there + 1u] == offsetsA[there]) {
+        return;
+    }
+    next[parts] = offsetsA[there];
+    end[parts] = offsetsA[there + 1u];
+    share[parts] = weight;
+    through[parts++] = 1.0;
+}
+
+void main() {
+    if (any(greaterThanEqual(pixel, pass.size))) {
+        return;
+    }
+    vec2 step = vec2(pass.values[0], pass.values[1]);
+    vec2 first = vec2(pass.values[2], pass.values[3]);
+    if (pass.above != 0) {
+        ivec2 at = ivec2(floor(vec2(pixel) + 0.5 + first));
+        if (all(greaterThanEqual(at, ivec2(0))) && all(lessThan(at, pass.size))) {
+            vec4 look = texelFetch(pictureA, texelOf(pictureA, at), 0);
+            take(look.a > 0.0 ? ivec2(floor(vec2(look.x, 1.0 - look.y) * vec2(pass.count, pass.base))) : ivec2(-1), 1.0);
+        }
+    } else {
+        vec2 size = max(step, vec2(1.0));
+        vec2 low = (vec2(pixel) + 0.5) * step + first - 0.5 * size;
+        if (size.x > 4.0) { // much smaller: a few of the many
+            for (int i = 0; i < 16; ++i) {
+                take(ivec2(floor(low + (vec2(i & 3, i >> 2) + 0.5) / 4.0 * size)), 1.0 / 16.0);
+            }
+        } else {
+            // What is asked of A beyond its edge is left out; the pixel is as full as it
+            // lies over A.
+            vec2 whole = vec2(pass.count, pass.base);
+            low = floor(low * 256.0 + 0.5) / 256.0;
+            vec2 inner = low + 0.5 * (size - step);
+            vec2 full = max(min(inner + step, whole) - max(inner, vec2(0.0)), vec2(0.0)) / step;
+            vec2 high = min(low + size, whole);
+            low = max(low, vec2(0.0));
+            vec2 weight = full / max(high - low, vec2(1e-6));
+            ivec2 from = ivec2(floor(low));
+            ivec2 to = ivec2(ceil(high));
+            for (int y = from.y; y < to.y; ++y) {
+                for (int x = from.x; x < to.x; ++x) {
+                    vec2 over = max(min(vec2(x + 1, y + 1), high) - max(vec2(x, y), low), vec2(0.0)) * weight;
+                    take(ivec2(x, y), over.x * over.y);
+                }
+            }
+        }
+    }
+    if (pass.mode == 0) {
+        offsets[slot] = 0u;
+        for (int part = 0; part < parts; ++part) {
+            offsets[slot] += end[part] - next[part];
+        }
+        return;
+    }
+    float outside = 1.0;
+    for (int part = 0; part < parts; ++part) {
+        outside -= share[part];
+    }
+    outside = outside > 1e-3 ? outside : 0.0;
+    for (uint to = offsets[slot]; to < uint(samples.length()); ++to) {
+        int from = -1;
+        float open = outside;
+        for (int part = 0; part < parts; ++part) {
+            open += share[part] * through[part];
+            if (next[part] < end[part] && (from < 0 || samplesA[next[part]].front < samplesA[next[from]].front)) {
+                from = part;
+            }
+        }
+        if (from < 0) {
+            break;
+        }
+        DeepSample moved = samplesA[next[from]];
+        vec4 color = colorOf(moved);
+        float own = open > 0.0 ? share[from] * through[from] / open : 0.0;
+        if (parts > 1 || outside > 0.0) {
+            through[from] *= 1.0 - color.a;
+            // What is left covers all: rounding must not open a gap.
+            moved = sampleOf(color * (own > 0.9999 ? 1.0 : own), moved.front, moved.back);
+        }
+        if (moved.front < DeepFar) {
+            moved.front = moved.front * pass.values[4] + pass.values[5];
+            moved.back = moved.back * pass.values[4] + pass.values[5];
+            if (moved.back <= 0.0) { // behind the camera
+                moved.rg = 0u;
+                moved.ba = 0u;
+            }
+        }
+        samples[to] = moved;
+        if ((pass.numbers & NumbersOut) != 0) {
+            Numbers along = numbersA[next[from]];
+            if (along.velocity != None) {
+                along.velocity = packHalf2x16(unpackHalf2x16(along.velocity) * pass.values[6]);
+            }
+            numbers[to] = along;
+        }
+        ++next[from];
+    }
+}
+#endif
+
+#ifdef FX_MERGE
+void main() {
+    if (any(greaterThanEqual(pixel, pass.size))) {
+        return;
+    }
+    uint a = offsetsA[slot];
+    uint endA = offsetsA[slot + 1u];
+    uint b = offsetsB[slot];
+    uint endB = offsetsB[slot + 1u];
+    if (pass.mode == 0) {
+        offsets[slot] = endA - a + endB - b;
+        return;
+    }
+    for (uint to = offsets[slot]; a < endA || b < endB; ++to) {
+        if (b >= endB || (a < endA && samplesA[a].front <= samplesB[b].front)) {
+            if ((pass.numbers & NumbersOut) != 0) {
+                numbers[to] = (pass.numbers & NumbersInA) != 0 ? numbersA[a] : Unknown;
+            }
+            samples[to] = samplesA[a++];
+        } else {
+            if ((pass.numbers & NumbersOut) != 0) {
+                numbers[to] = (pass.numbers & NumbersInB) != 0 ? numbersB[b] : Unknown;
+            }
+            samples[to] = samplesB[b++];
+        }
+    }
+}
+#endif
+
+#ifdef FX_MAP
+const int Grade = 0;
+const int Recolor = 1;
+const int Crop = 2;
+const int Holdout = 3;
+
+// values: gain (3), lift (3), 1 / gamma (3), saturation and hue as a matrix (9).
+// count: size of the lattice of a colour conversion, 0 = none; its first entry
+// is the shaper (kind, minimum, maximum).
+vec3 converted(vec3 color) {
+    vec4 shaper = lattice[0];
+    vec3 at = shaper.x > 1.5 ? log2(max(color, vec3(exp2(shaper.y)))) : color;
+    at = clamp((at - shaper.y) / (shaper.z - shaper.y), 0.0, 1.0) * float(pass.count - 1);
+    ivec3 low = min(ivec3(at), pass.count - 2);
+    vec3 t = at - vec3(low);
+    vec3 sum = vec3(0.0);
+    for (int i = 0; i < 8; ++i) {
+        ivec3 corner = ivec3(i & 1, (i >> 1) & 1, i >> 2);
+        vec3 weight = mix(1.0 - t, t, vec3(corner));
+        ivec3 place = low + corner;
+        sum += weight.x * weight.y * weight.z * lattice[1 + (place.z * pass.count + place.y) * pass.count + place.x].rgb;
+    }
+    return sum;
+}
+
+vec3 graded(vec3 color) {
+    vec3 gain = vec3(pass.values[0], pass.values[1], pass.values[2]);
+    vec3 lift = vec3(pass.values[3], pass.values[4], pass.values[5]);
+    vec3 power = vec3(pass.values[6], pass.values[7], pass.values[8]);
+    color = color * gain + lift * (1.0 - color);
+    color = sign(color) * pow(abs(color), power);
+    color = vec3(dot(color, vec3(pass.values[9], pass.values[10], pass.values[11])),
+                 dot(color, vec3(pass.values[12], pass.values[13], pass.values[14])),
+                 dot(color, vec3(pass.values[15], pass.values[16], pass.values[17])));
+    return pass.count > 0 ? converted(color) : color;
+}
+
+// The share of its alpha that a sample has in a stretch of it.
+float alphaOf(float alpha, float share) {
+    return 1.0 - exp(log(1.0 - alpha) * share);
+}
+
+// How much of `s` what lies in B lets through, seen from the camera: colour and
+// alpha times the result. A volume of A is cut where one of B begins or ends.
+float heldOut(DeepSample s, float alpha, uint first, uint end) {
+    float through = 1.0; // of B
+    if (!isVolume(s.front, s.back, alpha)) {
+        for (uint i = first; i < end && samplesB[i].front < s.front; ++i) {
+            DeepSample b = samplesB[i];
+            float covering = colorOf(b).a;
+            if (isVolume(b.front, b.back, covering) && b.back > s.front) {
+                covering = alphaOf(covering, (s.front - b.front) / (b.back - b.front));
+            }
+            through *= 1.0 - covering;
+        }
+        return through;
+    }
+    float density = -log(1.0 - alpha) / (s.back - s.front);
+    float own = 1.0; // of A before the stretch
+    float seen = 0.0;
+    for (uint i = first; i < end && samplesB[i].front < s.front; ++i) { // before it
+        DeepSample b = samplesB[i];
+        float covering = colorOf(b).a;
+        if (isVolume(b.front, b.back, covering) && b.back > s.front) {
+            covering = alphaOf(covering, (s.front - b.front) / (b.back - b.front));
+        }
+        through *= 1.0 - covering;
+    }
+    for (float at = s.front; at < s.back && through > 0.0;) {
+        float next = s.back;
+        float other = 0.0; // density of B
+        for (uint i = first; i < end && samplesB[i].front < s.back; ++i) {
+            DeepSample b = samplesB[i];
+            float covering = colorOf(b).a;
+            bool volume = isVolume(b.front, b.back, covering);
+            if (b.front > at) {
+                next = min(next, b.front);
+            } else if (volume && b.back > at) {
+                next = min(next, b.back);
+                other += -log(1.0 - covering) / (b.back - b.front);
+            } else if (!volume && b.front == at) {
+                through *= 1.0 - covering;
+            }
+        }
+        float both = (density + other) * (next - at);
+        seen += own * through * density / (density + other) * (1.0 - exp(-both));
+        own *= exp(-density * (next - at));
+        through *= exp(-other * (next - at));
+        at = next;
+    }
+    return seen / alpha;
+}
+
+void main() {
+    if (any(greaterThanEqual(pixel, pass.size))) {
+        return;
+    }
+    uint first = offsets[slot];
+    uint end = offsets[slot + 1u];
+    vec4 paint = vec4(0.0);
+    float power = 1.0;
+    if (pass.mode == Recolor && end > first) {
+        paint = texelFetch(pictureA, texelOf(pictureA, pixel), 0);
+        if (pass.values[0] > 0.5) { // the alpha of the picture as well
+            float open = 1.0;
+            for (uint i = first; i < end; ++i) {
+                open *= 1.0 - colorOf(samples[i]).a;
+            }
+            power = open > 0.0 && open < 1.0 ? log(max(1.0 - paint.a, 1e-6)) / log(open) : 1.0;
+        }
+    }
+    for (uint i = first; i < end; ++i) {
+        DeepSample s = samples[i];
+        vec4 color = colorOf(s);
+        if (color.a <= 0.0) {
+            continue;
+        }
+        if (pass.mode == Grade) {
+            color.rgb = graded(color.rgb / color.a) * color.a;
+        } else if (pass.mode == Recolor) {
+            color.a = color.a < 1.0 ? 1.0 - pow(1.0 - color.a, power) : 1.0;
+            color.rgb = paint.rgb * color.a;
+        } else if (pass.mode == Crop) {
+            float near = pass.values[0];
+            float far = pass.values[1];
+            float share = 1.0;
+            if (!isVolume(s.front, s.back, color.a)) {
+                share = s.front >= near && s.front <= far ? 1.0 : 0.0;
+            } else if (s.front < near || s.back > far) {
+                float front = max(s.front, near);
+                float back = min(s.back, far);
+                share = back > front ? (back - front) / (s.back - s.front) : 0.0;
+                s.front = share > 0.0 ? front : s.front;
+                s.back = share > 0.0 ? back : s.back;
+            }
+            float alpha = share <= 0.0 ? 0.0 : share < 1.0 ? alphaOf(color.a, share) : color.a;
+            color = vec4(color.rgb * (alpha / color.a), alpha);
+        } else {
+            color *= heldOut(s, color.a, offsetsB[slot], offsetsB[slot + 1u]);
+        }
+        samples[i] = sampleOf(color, s.front, s.back);
+    }
+}
+#endif
+
+#ifdef FX_FLATTEN
+vec4 result = vec4(0.0);
+float through = 1.0;
+
+void over(vec4 color) {
+    result += through * color;
+    through *= 1.0 - color.a;
+}
+
+// mode: bit 0 the picture, bit 1 the distance.
+void main() {
+    if (any(greaterThanEqual(pixel, pass.size))) {
+        return;
+    }
+    float nearest = 0.0;
+    uint end = offsets[slot + 1u];
+    for (uint i = offsets[slot]; i < end && through > 0.0;) {
+        DeepSample s = samples[i];
+        vec4 color = colorOf(s);
+        if (color.a <= 0.0) {
+            ++i;
+            continue;
+        }
+        nearest = nearest == 0.0 ? s.front : nearest;
+        // What overlaps from here on.
+        float reach = isVolume(s.front, s.back, color.a) ? s.back : s.front;
+        uint stop = i + 1u;
+        while (stop < end && samples[stop].front < reach) {
+            DeepSample next = samples[stop++];
+            reach = isVolume(next.front, next.back, colorOf(next).a) ? max(reach, next.back) : reach;
+        }
+        if (stop == i + 1u) {
+            over(color);
+            ++i;
+            continue;
+        }
+        for (float at = s.front; at < reach && through > 0.0;) {
+            float next = reach;
+            for (uint k = i; k < stop; ++k) { // surfaces at this distance; where the stretch ends
+                DeepSample part = samples[k];
+                vec4 own = colorOf(part);
+                bool volume = isVolume(part.front, part.back, own.a);
+                if (part.front > at) {
+                    next = min(next, part.front);
+                } else if (volume && part.back > at) {
+                    next = min(next, part.back);
+                } else if (!volume && part.front == at) {
+                    over(own);
+                }
+            }
+            float depth = 0.0; // optical, of all together
+            vec3 mixed = vec3(0.0);
+            for (uint k = i; k < stop; ++k) {
+                DeepSample part = samples[k];
+                vec4 own = colorOf(part);
+                if (own.a > 0.0 && isVolume(part.front, part.back, own.a) && part.front <= at && part.back > at) {
+                    float share = -log(1.0 - own.a) * (next - at) / (part.back - part.front);
+                    depth += share;
+                    mixed += own.rgb / own.a * share;
+                }
+            }
+            if (depth > 0.0) {
+                float alpha = 1.0 - exp(-depth);
+                over(vec4(mixed / depth * alpha, alpha));
+            }
+            at = next;
+        }
+        i = stop;
+    }
+    if ((pass.mode & 1) != 0) {
+        imageStore(outPicture, pixel, straightOf(result));
+    }
+    if ((pass.mode & 2) != 0) {
+        bool known = nearest > 0.0 && nearest < DeepFar;
+        imageStore(outDepth, pixel, known ? vec4(vec3(nearest), 1.0) : vec4(0.0));
+    }
+}
+#endif
+
+#ifdef FX_NUMBERS
+// mode: 0 the normal, 1 the position, 2 the velocity.
+void main() {
+    if (any(greaterThanEqual(pixel, pass.size))) {
+        return;
+    }
+    vec4 result = vec4(0.0);
+    for (uint i = offsets[slot]; i < offsets[slot + 1u] && pass.numbers != 0 && result.a == 0.0; ++i) {
+        if (colorOf(samples[i]).a <= 0.0) {
+            continue;
+        }
+        Numbers n = numbers[i];
+        if (pass.mode == 0 && n.normal != None) {
+            result = vec4(unfolded(unpackSnorm2x16(n.normal)), 1.0);
+        } else if (pass.mode == 1 && n.position[0] != None) {
+            result = vec4(uintBitsToFloat(n.position[0]), uintBitsToFloat(n.position[1]), uintBitsToFloat(n.position[2]), 1.0);
+        } else if (pass.mode == 2 && n.velocity != None) {
+            result = vec4(unpackHalf2x16(n.velocity), 0.0, 1.0);
+        }
+    }
+    imageStore(outPicture, pixel, result);
+}
+#endif
+#endif

@@ -1,0 +1,697 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Particles in chunks. Alive while the age is less than the life; a place without a
+// particle has life 0. The n-th particle of a system always gets place n modulo its
+// capacity, so there are no lists to keep and the same frames give the same bits.
+// Every pass takes any range of places, so a system may lie here in parts: chunk by
+// chunk gives the same as all at once.
+//
+//   FX_GATHER who is where, for the neighbours of FX_MOVE
+//   FX_EMIT   those born during the step; until then their age is negative
+//   FX_MOVE   a step of everything that is there, of the new ones what is left of it
+// Children are born of the particles of another system, after those have moved:
+//   FX_COUNT  how many each parent has now, summed within its workgroup
+//   FX_SUM    the sums of the workgroups; the counter of the system goes on
+//   FX_PLACE  the children, each to the place of its number
+
+layout(local_size_x = 256) in;
+
+#include "Simulation/simulation.glsl"
+
+layout(std430, set = 0, binding = 7) buffer Words { uint words[]; };
+// Hashed cells as large as neighbours reach, a table for every force between them: tag,
+// particles, sum of their places in the cell, sum of their velocities. Whole numbers:
+// the sums do not depend on who comes first.
+struct CrowdCell { uint tag; int count; int place[3]; int velocity[3]; };
+layout(std430, set = 0, binding = 8) buffer Crowd { CrowdCell crowd[]; };
+#include "Simulation/chunks.glsl"
+layout(set = 0, binding = 9) uniform sampler2D maskPicture;
+layout(set = 0, binding = 10) uniform sampler2D depthPicture;
+// Two for a place, of the last step: where it came from; the speed it hit something
+// with, 0 = not there, 1 = it was, 2 = born, unused, its age before.
+layout(std430, set = 0, binding = 11) buffer Trace { vec4 trace[]; };
+layout(std430, set = 0, binding = 12) buffer Born { uint born[]; }; // so far, by system
+// All children of the step, the number of the first; sums of the workgroups; those within them.
+layout(std430, set = 0, binding = 13) buffer Offsets { uint offsets[]; };
+// Volumes: their domains, their flow on lower faces and where that lies (Volumes/bricks.glsl).
+struct FlowGrid {
+    vec4 origin; // voxel
+    ivec4 cells; // 0: there is none
+};
+layout(std430, set = 0, binding = 14) readonly buffer Flows { FlowGrid flows[]; };
+#define FLOW(n, a, b, c)                                            \
+    layout(set = 0, binding = a) uniform sampler3D flowTable##n;    \
+    layout(set = 0, binding = b) uniform sampler3D flowField##n;    \
+    layout(set = 0, binding = c) uniform sampler3D flowMatter##n;
+FLOW(0, 15, 16, 17)
+FLOW(1, 18, 19, 20)
+FLOW(2, 21, 22, 23)
+FLOW(3, 24, 25, 26)
+FLOW(4, 27, 28, 29)
+FLOW(5, 30, 31, 32)
+#include "Volumes/bricks.glsl"
+
+
+layout(push_constant) uniform Pass {
+    uint base;    // of the system (chunks.glsl)
+    uint span;
+    uint first;   // place, or number among those born, of the first one to do
+    int count;    // how many from there
+    int capacity;
+    uint born;    // number of the first one born
+    int births;   // all of the step
+    uint low;     // the places that are here: these and
+    uint high;    // before this
+    uint traced;  // where the ways of place 0 are in `trace`: of the parent for children
+    int emitter;
+    int firstForce;
+    int forces;
+    int firstCollider;
+    int colliders;
+    float dt;
+    float time;    // seconds since the start
+    float before;  // where in the frame the step begins and ends
+    float after;
+    float frame;   // seconds
+    uint parentBase; // of the system the children come from
+    uint parentSpan;
+    int cells_;      // of a table of neighbours, a power of two
+    int traces;      // whether the way is traced
+} pass;
+
+mat4 between(mat4 a, mat4 b, float t) { return a * (1.0 - t) + b * t; }
+
+#define RANDOM(channel) randomOf(seed, number, channel)
+
+uint indexOf() { return pass.first + gl_WorkGroupID.y * gl_NumWorkGroups.x * 256u + gl_GlobalInvocationID.x; }
+bool isDone(uint index) { return index - pass.first >= uint(pass.count); }
+
+void putPosition(uint place, vec4 value) {
+    uint at = wordOf(pass.base, pass.span, place, 0u);
+    words[at] = floatBitsToUint(value.x);
+    words[at + pass.span] = floatBitsToUint(value.y);
+    words[at + 2u * pass.span] = floatBitsToUint(value.z);
+    words[at + StreamAge * pass.span] = floatBitsToUint(value.w);
+}
+void putVelocity(uint place, vec4 value) {
+    uint at = wordOf(pass.base, pass.span, place, 3u);
+    words[at] = floatBitsToUint(value.x);
+    words[at + pass.span] = floatBitsToUint(value.y);
+    words[at + 2u * pass.span] = floatBitsToUint(value.z);
+    words[at + (StreamLife - 3u) * pass.span] = floatBitsToUint(value.w);
+}
+// What it keeps for life: as large as its look says, and some randomness of its own.
+void putLook(uint place, uint seed, uint number, uint color) {
+    words[wordOf(pass.base, pass.span, place, StreamSizeSeed)] = 0x3C00u | (scramble(scramble(seed) ^ number) & 0xFFFF0000u);
+    words[wordOf(pass.base, pass.span, place, StreamColor)] = color;
+}
+
+const float CrowdPlace = 1024.0;
+const float CrowdSpeed = 16.0;
+const uint CrowdProbes = 32u;
+uint tagOf(ivec3 cell) { return scramble(uint(cell.x) * 73856093u ^ scramble(uint(cell.y) * 19349663u ^ scramble(uint(cell.z)))) | 1u; }
+uint slotOf(ivec3 cell, uint probe) {
+    return (scramble(uint(cell.x) + scramble(uint(cell.y) + scramble(uint(cell.z)))) + probe) & uint(pass.cells_ - 1);
+}
+ivec3 crowdPlaceOf(vec3 p, ivec3 cell, float reach) { return ivec3(round((p / reach - vec3(cell) - 0.5) * CrowdPlace)); }
+ivec3 crowdSpeedOf(vec3 v) { return ivec3(round(clamp(v, -1000.0, 1000.0) * CrowdSpeed)); }
+
+// Round `aim` within a cone.
+vec3 withinCone(vec3 aim, float cosine, vec2 u) {
+    cosine = mix(cosine, 1.0, u.x);
+    float sine = sqrt(max(1.0 - cosine * cosine, 0.0));
+    float phi = 6.28318530718 * u.y;
+    vec3 side = normalize(cross(abs(aim.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), aim));
+    return aim * cosine + (side * cos(phi) + cross(aim, side) * sin(phi)) * sine;
+}
+
+#if defined(FX_GATHER)
+
+// `emitter`: the force, `first` on: places.
+void main() {
+    uint place = indexOf();
+    if (isDone(place)) {
+        return;
+    }
+    vec4 position = positionAt(pass.base, pass.span, place);
+    vec4 velocity = velocityAt(pass.base, pass.span, place);
+    if (position.w < 0.0 || position.w >= velocity.w || any(greaterThan(abs(position.xyz), vec3(1e6)))) {
+        return;
+    }
+    ForceRecord f = forces[pass.emitter];
+    float reach = f.position.w;
+    ivec3 cell = ivec3(floor(position.xyz / reach));
+    uint tag = tagOf(cell);
+    for (uint probe = 0u; probe < CrowdProbes; ++probe) {
+        uint at = uint(f.kind.z) * uint(pass.cells_) + slotOf(cell, probe);
+        uint there = atomicCompSwap(crowd[at].tag, 0u, tag);
+        if (there == 0u || there == tag) {
+            ivec3 off = crowdPlaceOf(position.xyz, cell, reach);
+            ivec3 speed = crowdSpeedOf(velocity.xyz);
+            atomicAdd(crowd[at].count, 1);
+            for (int i = 0; i < 3; ++i) {
+                atomicAdd(crowd[at].place[i], off[i]);
+                atomicAdd(crowd[at].velocity[i], speed[i]);
+            }
+            return;
+        }
+    }
+}
+
+#elif defined(FX_EMIT)
+
+vec3 inBall(vec3 u) {
+    float z = 1.0 - 2.0 * u.x;
+    float r = sqrt(max(1.0 - z * z, 0.0));
+    float phi = 6.28318530718 * u.y;
+    return vec3(r * cos(phi), r * sin(phi), z) * pow(u.z, 1.0 / 3.0);
+}
+
+void main() {
+    uint index = indexOf();
+    if (isDone(index)) {
+        return;
+    }
+    uint number = pass.born + index;
+    uint place = number % uint(pass.capacity);
+    if (place < pass.low || place >= pass.high) {
+        return;
+    }
+    EmitterRecord e = emitters[pass.emitter];
+    uint seed = uint(e.source.w);
+    uint color = 0xFFFFFFFFu;
+    vec3 u = vec3(RANDOM(0u), RANDOM(1u), RANDOM(2u));
+    vec3 local = vec3(0.0);
+    vec3 normal = vec3(0.0);
+    vec3 moving = vec3(0.0); // what it comes from, besides the emitter
+    int shape = int(e.shape.w);
+    bool there = true;
+    if (shape == 1) {
+        local = (u - 0.5) * e.shape.xyz;
+        normal = local;
+    } else if (shape == 2) {
+        local = inBall(u) * 0.5 * e.shape.xyz;
+        normal = local;
+    } else if (shape == 3 || shape == 6) { // a triangle or a crack by its share of the area, a point in it
+        int low = e.source.x;
+        int high = e.source.x + e.source.y - 1;
+        float wanted = u.x * triangles[high * 3].w;
+        while (low < high) {
+            int middle = (low + high) / 2;
+            if (triangles[middle * 3].w < wanted) {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        vec3 a = triangles[low * 3].xyz;
+        vec3 b = triangles[low * 3 + 1].xyz;
+        vec3 c = triangles[low * 3 + 2].xyz;
+        if (shape == 6) {
+            float side = max(length(b), 1e-6);
+            vec3 along = normalize(cross(abs(b.y) < 0.9 * side ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), b));
+            local = a + (along * (u.y - 0.5) + cross(b / side, along) * (u.z - 0.5)) * side;
+            normal = RANDOM(8u) < 0.5 ? b : -b; // out of both sides
+            moving = c;
+        } else {
+            float r = sqrt(u.y);
+            local = a + (b - a) * (r * (1.0 - u.z)) + (c - a) * (r * u.z);
+            normal = cross(b - a, c - a);
+        }
+    } else if (shape == 4) { // thrown until one hits the inside
+        FieldRecord field = fields[e.source.z];
+        there = false;
+        for (uint i = 0u; i < 64u && !there; ++i) {
+            vec3 at = vec3(RANDOM(16u + i * 3u), RANDOM(17u + i * 3u), RANDOM(18u + i * 3u));
+            local = field.origin.xyz + at * vec3(field.size.xyz - 1) * field.origin.w;
+            there = fieldAt(e.source.z, local) <= 0.0;
+        }
+        normal = fieldNormal(e.source.z, local);
+    } else if (shape == 5) { // by the alpha of the picture, `size.y` metres high
+        there = false;
+        for (uint i = 0u; i < 64u && !there; ++i) {
+            vec3 at = vec3(RANDOM(16u + i * 3u), RANDOM(17u + i * 3u), RANDOM(18u + i * 3u));
+            vec4 seen = textureLod(maskPicture, vec2(at.x, 1.0 - at.y), 0.0);
+            there = seen.a > at.z;
+            color = packUnorm4x8(vec4(sqrt(clamp(seen.rgb, 0.0, 1.0)), 1.0));
+            local = vec3((at.x - 0.5) * e.life.z * e.shape.y, (at.y - 0.5) * e.shape.y, 0.0);
+        }
+        normal = vec3(0.0, 0.0, 1.0);
+    }
+
+    // The direction within the cone, bent to the normal.
+    vec3 aim = e.direction.xyz;
+    if (dot(normal, normal) > 1e-20) {
+        aim = mix(aim, normalize(normal), e.spread.z);
+    }
+    aim = dot(aim, aim) > 1e-12 ? normalize(aim) : vec3(0.0, 1.0, 0.0);
+    aim = withinCone(aim, e.spread.x, vec2(RANDOM(3u), RANDOM(4u)));
+
+    // Born anywhere within the step, from where the emitter was then.
+    float share = (float(index) + RANDOM(5u)) / float(pass.births);
+    mat4 world = between(e.before, e.world, mix(pass.before, pass.after, share));
+    vec3 at = (world * vec4(local, 1.0)).xyz;
+    vec3 carried = ((e.world - e.before) * vec4(local, 1.0)).xyz / pass.frame + moving;
+    vec3 turned = mat3(world) * aim;
+    float speed = e.direction.w * (1.0 + e.spread.y * (2.0 * RANDOM(6u) - 1.0));
+    vec3 velocity = turned / max(length(turned), 1e-12) * speed + carried * e.spread.w;
+    float life = max(e.life.x * (1.0 + e.life.y * (2.0 * RANDOM(7u) - 1.0)), 1e-3);
+    putPosition(place, vec4(at, -pass.dt * max(share, 1e-6)));
+    putVelocity(place, vec4(velocity, there ? life : 0.0));
+    putLook(place, seed, number, color);
+}
+
+#elif defined(FX_COUNT) || defined(FX_PLACE)
+
+const int TriggerBirth = 0;
+const int TriggerTrail = 1;
+const int TriggerCollision = 2;
+
+// The parents are the places from `first` on, `count` of them; the tables of `offsets`
+// are of these.
+int groupsOf() { return (pass.count + 255) / 256; }
+
+struct Parent {
+    vec3 from;
+    vec3 to;
+    vec3 velocity;
+    float before; // its age when the step began, or it did
+    float now;    // or at its end
+    float until;  // when the step is over: it is at `to` then
+    float phase;  // of its trail
+    int children;
+};
+
+Parent parentAt(uint index, EmitterRecord e) {
+    uint place = pass.first + index;
+    vec4 come = trace[pass.traced + place * 2u];
+    vec4 event = trace[pass.traced + place * 2u + 1u];
+    vec4 position = positionAt(pass.parentBase, pass.parentSpan, place);
+    vec4 velocity = velocityAt(pass.parentBase, pass.parentSpan, place);
+    Parent p;
+    p.from = come.xyz;
+    p.to = position.xyz;
+    p.velocity = velocity.xyz;
+    p.before = max(event.w, 0.0);
+    p.now = velocity.w > 0.0 ? min(position.w, velocity.w) : position.w; // 0: it vanished at a wall
+    p.until = position.w;
+    p.phase = randomOf(uint(e.source.w) ^ 0x5bd1e995u, place, 0u);
+    int trigger = int(e.shape.x);
+    p.children = 0;
+    if (event.y == 0.0) {
+        return p;
+    }
+    int most = min(4096, 2000000000 / max(pass.count, 1)); // their sum stays a number
+    int burst = min(int(e.shape.y), most);
+    if (trigger == TriggerBirth) {
+        p.children = event.y == 2.0 ? burst : 0;
+        p.now = p.before;
+    } else if (trigger == TriggerTrail) {
+        p.children = clamp(int(floor(p.now * e.shape.z + p.phase) - floor(p.before * e.shape.z + p.phase)), 0, most);
+    } else if (trigger == TriggerCollision) {
+        p.children = event.x >= max(e.shape.w, 1e-6) ? burst : 0;
+    } else {
+        p.children = position.w >= velocity.w ? burst : 0;
+    }
+    return p;
+}
+
+#ifdef FX_COUNT
+shared uint sums[256];
+
+void main() {
+    uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    uint i = gl_LocalInvocationID.x;
+    uint index = group * 256u + i;
+    uint own = index < uint(pass.count) ? uint(parentAt(index, emitters[pass.emitter]).children) : 0u;
+    sums[i] = own;
+    barrier();
+    for (uint span = 1u; span < 256u; span *= 2u) {
+        if ((i & span) != 0u) {
+            sums[i] += sums[(i & ~(span * 2u - 1u)) + span - 1u];
+        }
+        barrier();
+    }
+    if (index < uint(pass.count)) {
+        offsets[2 + groupsOf() + int(index)] = sums[i] - own;
+    }
+    if (i == 255u) {
+        offsets[2u + group] = sums[255];
+    }
+}
+#else
+void main() {
+    uint index = indexOf() - pass.first;
+    if (index >= uint(pass.count)) {
+        return;
+    }
+    EmitterRecord e = emitters[pass.emitter];
+    Parent p = parentAt(index, e);
+    if (p.children == 0) {
+        return;
+    }
+    uint before = offsets[2u + index / 256u] + offsets[2 + groupsOf() + int(index)];
+    // More than there is room for: only the last ones stay.
+    int first = max(int(offsets[0]) - pass.capacity - int(before), 0);
+    uint seed = uint(e.source.w);
+    float speedOfParent = length(p.velocity);
+    vec3 aim = speedOfParent > 1e-6 ? p.velocity / speedOfParent : vec3(0.0, 1.0, 0.0);
+    float lasts = p.until - p.before;
+    uint parent = pass.first + index;
+    float parentAge = positionAt(pass.parentBase, pass.parentSpan, parent).w;
+    float parentLife = velocityAt(pass.parentBase, pass.parentSpan, parent).w;
+    uint color = words[wordOf(pass.parentBase, pass.parentSpan, parent, StreamColor)];
+    for (int child = first; child < p.children; ++child) {
+        uint number = offsets[1] + before + uint(child);
+        uint place = number % uint(pass.capacity);
+        if (place < pass.low || place >= pass.high) {
+            continue;
+        }
+        float age = p.now;
+        if (int(e.shape.x) == TriggerTrail) {
+            age = clamp((floor(p.before * e.shape.z + p.phase) + 1.0 + float(child) - p.phase) / e.shape.z, p.before, p.now);
+        }
+        float share = lasts > 0.0 ? (age - p.before) / lasts : (int(e.shape.x) == TriggerBirth ? 0.0 : 1.0);
+        vec3 way = withinCone(aim, e.spread.x, vec2(RANDOM(3u), RANDOM(4u)));
+        float speed = e.direction.w * (1.0 + e.spread.y * (2.0 * RANDOM(6u) - 1.0));
+        float life = max(e.life.x * (1.0 + e.life.y * (2.0 * RANDOM(7u) - 1.0)), 1e-3);
+        // What of the step is over at its birth.
+        float rest = int(e.shape.x) == TriggerBirth ? parentAge : max(parentAge - age, 0.0);
+        rest = parentLife > 0.0 ? min(rest, pass.dt) : 0.0;
+        putPosition(place, vec4(mix(p.from, p.to, share), -max(pass.dt - rest, pass.dt * 1e-6)));
+        putVelocity(place, vec4(way * speed + p.velocity * e.spread.w, life));
+        putLook(place, seed, number, color);
+    }
+}
+#endif
+
+#elif defined(FX_SUM)
+
+shared uint sums[256];
+
+void main() {
+    // Every invocation a stretch of the workgroups.
+    uint groups = uint(pass.count + 255) / 256u;
+    uint each = (groups + 255u) / 256u;
+    uint i = gl_LocalInvocationID.x;
+    uint own = 0u;
+    for (uint g = i * each; g < min((i + 1u) * each, groups); ++g) {
+        own += offsets[2u + g];
+    }
+    sums[i] = own;
+    barrier();
+    for (uint span = 1u; span < 256u; span *= 2u) {
+        if ((i & span) != 0u) {
+            sums[i] += sums[(i & ~(span * 2u - 1u)) + span - 1u];
+        }
+        barrier();
+    }
+    uint before = sums[i] - own;
+    for (uint g = i * each; g < min((i + 1u) * each, groups); ++g) {
+        uint here = offsets[2u + g];
+        offsets[2u + g] = before;
+        before += here;
+    }
+    if (i == 255u) {
+        offsets[0] = sums[255];
+        offsets[1] = born[pass.emitter];
+        born[pass.emitter] += sums[255];
+    }
+}
+
+#else
+
+vec4 flowCell(int volume, ivec3 size, vec3 at) {
+#define TAKE(n) if (volume == n) return mixedIn(flowTable##n, flowField##n, size, at);
+    TAKE(0) TAKE(1) TAKE(2) TAKE(3) TAKE(4)
+    return mixedIn(flowTable5, flowField5, size, at);
+}
+// Density, temperature and fuel of a volume at a point of the world.
+vec4 matterAt(int volume, vec3 p) {
+    FlowGrid grid = flows[volume];
+    vec3 at = (p - grid.origin.xyz) / grid.origin.w;
+    if (any(lessThan(at, vec3(0.0))) || any(greaterThan(at, vec3(grid.cells.xyz)))) {
+        return vec4(0.0);
+    }
+#define MATTER(n) if (volume == n) return mixedIn(flowTable##n, flowMatter##n, grid.cells.xyz, at);
+    MATTER(0) MATTER(1) MATTER(2) MATTER(3) MATTER(4)
+    return mixedIn(flowTable5, flowMatter5, grid.cells.xyz, at);
+}
+// Of a volume at a point of the world; w: how much it acts there.
+vec4 flowAt(int volume, vec3 p) {
+    FlowGrid grid = flows[volume];
+    vec3 at = (p - grid.origin.xyz) / grid.origin.w;
+    vec3 inside = min(at, vec3(grid.cells.xyz) - at);
+    float acts = grid.cells.x > 0 ? clamp(min(inside.x, min(inside.y, inside.z)), 0.0, 1.0) : 0.0;
+    if (acts <= 0.0) {
+        return vec4(0.0);
+    }
+    return vec4(flowCell(volume, grid.cells.xyz, at + vec3(0.5, 0.0, 0.0)).x, flowCell(volume, grid.cells.xyz, at + vec3(0.0, 0.5, 0.0)).y,
+                flowCell(volume, grid.cells.xyz, at + vec3(0.0, 0.0, 0.5)).z, acts);
+}
+// Who is near, cell by cell: which way out of the crowd (xyz, at most 1 long) and how
+// dense it is (w, 0..1); `along`: how they move.
+vec4 crowdAt(ForceRecord f, vec3 p, vec3 v, bool counted, uint number, out vec3 along) {
+    float reach = f.position.w;
+    ivec3 own = ivec3(floor(p / reach));
+    vec3 out_ = vec3(0.0);
+    float mass = 0.0;
+    along = vec3(0.0);
+    for (int i = 0; i < 27; ++i) {
+        ivec3 cell = own + ivec3(i % 3, i / 3 % 3, i / 9) - 1;
+        uint tag = tagOf(cell);
+        for (uint probe = 0u; probe < CrowdProbes; ++probe) {
+            CrowdCell c = crowd[uint(f.kind.z) * uint(pass.cells_) + slotOf(cell, probe)];
+            if (c.tag == 0u) {
+                break;
+            }
+            if (c.tag != tag) {
+                continue;
+            }
+            ivec3 place = ivec3(c.place[0], c.place[1], c.place[2]);
+            ivec3 speed = ivec3(c.velocity[0], c.velocity[1], c.velocity[2]);
+            if (cell == own && counted) { // not itself
+                c.count -= 1;
+                place -= crowdPlaceOf(p, own, reach);
+                speed -= crowdSpeedOf(v);
+            }
+            if (c.count > 0) {
+                float n = float(c.count);
+                vec3 off = p / reach - (vec3(cell) + 0.5 + vec3(place) / (CrowdPlace * n));
+                float r = length(off);
+                float w = max(1.0 - r, 0.0);
+                w *= w * n;
+                if (r < 1e-3 && n < 8.0) { // born at the same place: any way out
+                    off = 0.25 * normalize(vec3(randomOf(number, 0u, 1u), randomOf(number, 1u, 1u), randomOf(number, 2u, 1u)) - 0.4999);
+                }
+                out_ += w * off;
+                along += w * vec3(speed) / (CrowdSpeed * n);
+                mass += w;
+            }
+            break;
+        }
+    }
+    along /= max(mass, 1e-6);
+    // As steep as the crowd thins out: nothing where it is even, whatever the cells.
+    out_ *= 4.0 / max(mass, 1e-6);
+    return vec4(out_ / max(length(out_), 1.0), mass / (mass + 4.0));
+}
+float dragAt(EmitterRecord e, float t) {
+    float at = clamp(t, 0.0, 1.0) * 63.0;
+    int i = min(int(at), 62);
+    return mix(e.drag[i / 4][i % 4], e.drag[(i + 1) / 4][(i + 1) % 4], at - float(i));
+}
+
+// What touches at `p` (0: nothing), pushed out along `normal`.
+struct Contact {
+    vec3 point;
+    vec3 normal;
+    vec3 velocity;
+    bool hit;
+};
+
+Contact touch(ColliderRecord c, vec3 from, vec3 to) {
+    Contact contact = Contact(to, vec3(0.0, 1.0, 0.0), vec3(0.0), false);
+    float radius = max(c.surface.z, 1e-3); // on a surface is not yet behind it
+    if (c.kind.x == ColliderFloor) {
+        contact.hit = to.y < c.shape.x + radius;
+        contact.point.y = max(to.y, c.shape.x + radius);
+        return contact;
+    }
+    if (c.kind.x == ColliderDepth) {
+        vec4 clip = c.inverse * vec4(to, 1.0);
+        vec2 at = clip.xy / max(clip.w, 1e-6) * 0.5 + 0.5;
+        if (clip.w <= 1e-6 || any(lessThan(at, vec2(0.0))) || any(greaterThan(at, vec2(1.0)))) {
+            return contact;
+        }
+        vec4 seen = textureLod(depthPicture, at, 0.0);
+        if (seen.a < 0.5 || clip.w < seen.r - radius || clip.w > seen.r + c.surface.w) {
+            return contact;
+        }
+        // The surface around the pixel, seen from the camera.
+        vec2 texel = 1.0 / vec2(textureSize(depthPicture, 0));
+        vec3 corner[4];
+        for (int i = 0; i < 4; ++i) {
+            vec2 uv = at + texel * vec2(i == 0 ? -1.0 : i == 1 ? 1.0 : 0.0, i == 2 ? -1.0 : i == 3 ? 1.0 : 0.0);
+            vec4 z = textureLod(depthPicture, uv, 0.0);
+            float d = z.a < 0.5 ? seen.r : z.r;
+            corner[i] = vec3((uv.x * 2.0 - 1.0) * c.shape.x * d, (1.0 - uv.y * 2.0) * c.shape.y * d, -d);
+        }
+        vec3 n = cross(corner[1] - corner[0], corner[2] - corner[3]);
+        n = dot(n, n) > 0.0 ? normalize(n) : vec3(0.0, 0.0, 1.0);
+        n *= n.z < 0.0 ? -1.0 : 1.0;
+        contact.normal = normalize(mat3(c.world) * n);
+        vec3 eye = c.world[3].xyz;
+        contact.point = eye + (to - eye) * (max(seen.r - radius, 1e-3) / clip.w);
+        contact.hit = true;
+        return contact;
+    }
+    // At the end of the step; it came from where the collider was before.
+    mat4 world = between(c.before, c.world, pass.after);
+    mat4 moved = between(c.before, c.world, pass.before);
+    mat4 inside = c.before == c.world ? c.inverse : inverse(world);
+    mat4 insideBefore = c.before == c.world ? c.inverse : inverse(moved);
+    vec3 a = (insideBefore * vec4(from, 1.0)).xyz;
+    vec3 b = (inside * vec4(to, 1.0)).xyz;
+    float scale = scaleOf(world);
+    float reach = radius / scale;
+    vec3 local = b;
+    vec3 normal = vec3(0.0);
+    if (c.kind.x == ColliderCard) {
+        float side = a.z >= 0.0 ? 1.0 : -1.0;
+        float gap = b.z * side;
+        if (gap >= reach) {
+            return contact;
+        }
+        vec3 crossing = a.z * b.z < 0.0 ? mix(a, b, a.z / (a.z - b.z)) : b;
+        if (any(greaterThan(abs(crossing.xy), c.shape.xy)) || (a.z * b.z >= 0.0 && abs(b.z) > reach)) {
+            return contact;
+        }
+        local = vec3(crossing.xy, side * reach);
+        normal = vec3(0.0, 0.0, side);
+    } else {
+        // Along the way in steps the distance allows: nothing fast slips through.
+        int field = c.kind.z;
+        float whole = length(b - a);
+        vec3 way = whole > 0.0 ? (b - a) / whole : vec3(0.0);
+        float gone = 0.0;
+        float cell = fields[field].origin.w;
+        float limit = max(reach, 0.25 * cell);
+        bool touched = false;
+        for (int i = 0; i < 24; ++i) {
+            local = a + way * gone;
+            float d = fieldAt(field, local);
+            if (d < limit) {
+                touched = i > 0 || d < 0.0 || dot(fieldNormal(field, local), way) < 0.0;
+                if (touched) {
+                    normal = fieldNormal(field, local);
+                    local += normal * (limit - d);
+                    break;
+                }
+                d = limit;
+            }
+            if (gone >= whole) {
+                break;
+            }
+            gone = min(gone + max(d - 0.5 * limit, 0.25 * cell), whole);
+        }
+        if (!touched) {
+            return contact;
+        }
+    }
+    contact.hit = true;
+    contact.point = (world * vec4(local, 1.0)).xyz;
+    contact.normal = normalize(transpose(mat3(inside)) * normal);
+    contact.velocity = motionOf(c, local, pass.frame);
+    return contact;
+}
+
+void main() {
+    uint place = indexOf();
+    if (isDone(place)) {
+        return;
+    }
+    vec4 position = positionAt(pass.base, pass.span, place);
+    vec4 velocity = velocityAt(pass.base, pass.span, place);
+    bool traced = pass.traces != 0;
+    if (position.w >= velocity.w) {
+        if (traced) {
+            trace[pass.traced + place * 2u + 1u] = vec4(0.0);
+        }
+        return;
+    }
+    vec3 p = position.xyz;
+    vec3 v = velocity.xyz;
+    float dt = pass.dt + min(position.w, 0.0);
+    vec3 push = vec3(0.0);  // m / s^2
+    float response = 0.0;   // 1 / s: how fast flows take it along
+    vec3 flow = vec3(0.0);  // response x speed of the flow
+    EmitterRecord own = emitters[pass.emitter];
+    float drag = dragAt(own, max(position.w, 0.0) / velocity.w);
+    response += own.life.w * drag;
+    for (int i = 0; i < pass.forces; ++i) {
+        ForceRecord f = forces[pass.firstForce + i];
+        float strength = f.direction.w;
+        if (f.kind.x < 6 || f.kind.x >= 8) {
+            vec4 matter = f.kind.x == 8 && f.kind.w >= 0 ? matterAt(f.kind.w, p) : vec4(0.0);
+            addForce(f, FieldPlace(p, v, matter, pass.time), drag, push, response, flow);
+        } else if (f.kind.x == 7) {
+            vec3 along;
+            vec4 away = crowdAt(f, p, v, position.w >= 0.0, place, along);
+            push += away.xyz * away.w * strength;
+            response += f.shape.x * away.w;
+            flow += f.shape.x * away.w * along;
+        } else {
+            vec4 here = flowAt(f.kind.z, p);
+            vec4 u = flowAt(f.kind.z, p + 0.5 * dt * here.xyz); // half way: round a vortex, not out of it
+            u = u.w > 0.0 ? u : here;
+            u.xyz += strength > 0.0 ? strength * length(u.xyz) * turbulence(p, f.shape.y, pass.time * f.shape.z, f.kind.y) : vec3(0.0);
+            response += f.shape.x * here.w;
+            flow += f.shape.x * here.w * u.xyz;
+        }
+    }
+    // Exact while the forces hold: any drag is stable at any step.
+    vec3 later;
+    vec3 moved;
+    if (response * dt > 1e-4) {
+        vec3 rest = (push + flow) / response;
+        float keep = exp(-response * dt);
+        later = rest + (v - rest) * keep;
+        moved = rest * dt + (v - rest) * ((1.0 - keep) / response);
+    } else {
+        later = v + (push + flow - v * response) * dt;
+        moved = (v + later) * 0.5 * dt;
+    }
+    vec3 to = p + moved;
+    float life = velocity.w;
+    float impact = 0.0;
+    for (int i = 0; i < pass.colliders; ++i) {
+        ColliderRecord c = colliders[pass.firstCollider + i];
+        Contact contact = touch(c, p, to);
+        if (!contact.hit) {
+            continue;
+        }
+        to = contact.point;
+        impact = max(impact, -dot(later - contact.velocity, contact.normal));
+        if (c.kind.y == 2) {
+            life = 0.0;
+        } else if (c.kind.y == 1) {
+            later = contact.velocity;
+        } else {
+            vec3 relative = later - contact.velocity;
+            float into = dot(relative, contact.normal);
+            if (into < 0.0) {
+                relative = (relative - into * contact.normal) * (1.0 - c.surface.y) - into * c.surface.x * contact.normal;
+                later = relative + contact.velocity;
+            }
+        }
+    }
+    if (traced) {
+        trace[pass.traced + place * 2u] = vec4(p, 0.0);
+        trace[pass.traced + place * 2u + 1u] = vec4(impact, position.w < 0.0 ? 2.0 : 1.0, 0.0, position.w);
+    }
+    putPosition(place, vec4(to, position.w + pass.dt));
+    putVelocity(place, vec4(later, life));
+}
+#endif

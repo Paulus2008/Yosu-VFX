@@ -1,0 +1,198 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// A sea at a time (RenderCore/Liquid/OceanWaves.h).
+//
+//   FX_WAVES    every wave has moved on: height, way and velocity
+//   FX_TURN     the waves of a line added up (FFT, Stockham), along x or z
+//   FX_MAPS     what comes of it, for who asks
+//   FX_ROUGHER  the same for who sees less
+//   FX_SHEET    the vertices of its surface
+
+#if defined(FX_TURN) || defined(FX_SHEET)
+layout(local_size_x = 64) in;
+#else
+layout(local_size_x = 8, local_size_y = 8) in;
+#endif
+
+#define SEA_BINDING 2
+#define SEA_ACCESS
+#include "Simulation/ocean.glsl"
+
+layout(std430, set = 0, binding = 0) readonly buffer Waves { vec4 waves[]; };
+layout(std430, set = 0, binding = 1) buffer Work { vec2 work[]; }; // 3 numbers a wave: two of the six each
+layout(std430, set = 0, binding = 3) buffer Vertices { float vertices[]; }; // OceanWaves::VertexFloats each, as liquid_surface.comp
+
+layout(push_constant) uniform Pass {
+    vec4 place;  // sheet: its middle at rest (2), metres of a cell, how much larger the next ring is
+    ivec4 count; // sheet: cells along x and z, rings, whether it is only a frame
+    float turns; // of OceanSpectrum::Period
+    float choppy;
+    int level;   // of a map; 0, 1: along x, z
+    float blend; // sheet: metres round a frame in which nothing moves aside yet
+    float low;   // the lattice of the liquid within a frame: its lowest point, metres apart
+    float apart;
+} pass;
+
+const float Pi = 3.14159265358979;
+
+int at(int square, int field, ivec2 p) {
+    int n = seaSize();
+    return ((square * 3 + field) * n + p.y) * n + p.x;
+}
+vec2 times(vec2 a, vec2 b) { return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x); }
+
+#ifdef FX_WAVES
+void main() {
+    int n = seaSize();
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    int square = int(gl_GlobalInvocationID.z);
+    vec2 k = vec2(mix(p, p - n, greaterThanEqual(p, ivec2(n / 2)))) * (2.0 * Pi / sea[SeaLengths + square]);
+    float l = length(k);
+    vec2 height = vec2(0.0);
+    vec2 rising = vec2(0.0);
+    vec2 aim = vec2(0.0);
+    if (l > 0.0) {
+        aim = k / l;
+        // A whole number of times in the period.
+        float rounds = max(floor(sqrt(9.81 * l) * (1024.0 / (2.0 * Pi)) + 0.5), 1.0);
+        float phase = -2.0 * Pi * fract(rounds * pass.turns);
+        vec2 turn = vec2(cos(phase), sin(phase));
+        vec4 w = waves[(square * n + p.y) * n + p.x];
+        vec2 there = times(w.xy, turn);
+        vec2 back = times(w.zw, vec2(turn.x, -turn.y));
+        height = there + back;
+        vec2 change = (back - there) * (rounds * 2.0 * Pi / 1024.0);
+        rising = vec2(-change.y, change.x);
+    }
+    // Aside: a quarter of a wave later. Two real numbers go as one.
+    vec2 aside = vec2(-height.y, height.x) * pass.choppy;
+    vec2 going = vec2(-rising.y, rising.x) * pass.choppy;
+    vec2 parts[6] = vec2[6](height, aside * aim.x, aside * aim.y, rising, going * aim.x, going * aim.y);
+    for (int i = 0; i < 3; ++i) {
+        vec2 a = parts[i * 2];
+        vec2 b = parts[i * 2 + 1];
+        work[at(square, i, p)] = a + vec2(-b.y, b.x);
+    }
+}
+#endif
+
+#ifdef FX_TURN
+shared vec2 line[2][512];
+void main() {
+    int n = seaSize();
+    int row = int(gl_WorkGroupID.x);
+    int field = int(gl_WorkGroupID.y);
+    uint own = gl_LocalInvocationID.x;
+    for (int i = int(own); i < n; i += 64) {
+        line[0][i] = work[at(field / 3, field % 3, pass.level == 0 ? ivec2(i, row) : ivec2(row, i))];
+    }
+    barrier();
+    int from = 0;
+    for (int span = 1; span < n; span *= 2) {
+        for (int j = int(own); j < n / 2; j += 64) {
+            int k = j & (span - 1);
+            float angle = Pi * float(k) / float(span);
+            vec2 a = line[from][j];
+            vec2 b = times(line[from][j + n / 2], vec2(cos(angle), sin(angle)));
+            int to = (j - k) * 2 + k;
+            line[1 - from][to] = a + b;
+            line[1 - from][to + span] = a - b;
+        }
+        from = 1 - from;
+        barrier();
+    }
+    for (int i = int(own); i < n; i += 64) {
+        work[at(field / 3, field % 3, pass.level == 0 ? ivec2(i, row) : ivec2(row, i))] = line[from][i];
+    }
+}
+#endif
+
+#ifdef FX_MAPS
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    int square = int(gl_GlobalInvocationID.z);
+    vec2 a = work[at(square, 0, p)]; // height, x
+    vec2 b = work[at(square, 1, p)]; // z, how fast it rises
+    vec2 c = work[at(square, 2, p)]; // and goes along x and z
+    int to = seaCell(square, 0, p);
+    float parts[6] = float[6](a.y, a.x, b.x, c.x, b.y, c.y);
+    for (int i = 0; i < 6; ++i) sea[to + i] = parts[i];
+}
+#endif
+
+#ifdef FX_ROUGHER
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    int square = int(gl_GlobalInvocationID.z);
+    if (any(greaterThanEqual(p, ivec2(seaSize() >> pass.level)))) {
+        return;
+    }
+    int to = seaCell(square, pass.level, p);
+    for (int i = 0; i < SeaFloats; ++i) {
+        sea[to + i] = 0.25 * (sea[seaCell(square, pass.level - 1, p * 2) + i] + sea[seaCell(square, pass.level - 1, p * 2 + ivec2(1, 0)) + i] +
+                              sea[seaCell(square, pass.level - 1, p * 2 + ivec2(0, 1)) + i] + sea[seaCell(square, pass.level - 1, p * 2 + ivec2(1, 1)) + i]);
+    }
+}
+#endif
+
+#ifdef FX_SHEET
+// First the points within, unless it is a frame; then rings, each larger than the last.
+vec2 onRing(int i) { // from the middle, in cells of the first ring
+    ivec2 n = pass.count.xy;
+    ivec2 p = i < n.x                ? ivec2(i, 0)
+              : i < n.x + n.y        ? ivec2(n.x, i - n.x)
+              : i < 2 * n.x + n.y    ? ivec2(2 * n.x + n.y - i, n.y)
+                                     : ivec2(0, 2 * (n.x + n.y) - i);
+    return vec2(p) - 0.5 * vec2(n);
+}
+float steady = 0.0; // 1: at the frame the water only goes up and down
+vec3 placeOf(vec2 rest, float spacing, out vec3 speed) {
+    vec2 q = steady > 0.0 ? mix(rest, seaOrigin(rest, spacing), steady) : rest;
+    SeaPlace s = seaAt(q, spacing);
+    speed = s.speeds[0] + s.speeds[1] + s.speeds[2];
+    return vec3(mix(q.x + s.way.x, rest.x, steady), sea[SeaLevel] + s.way.y, mix(q.y + s.way.z, rest.y, steady));
+}
+void main() {
+    ivec2 n = pass.count.xy;
+    int within = pass.count.w != 0 ? 0 : (n.x + 1) * (n.y + 1);
+    int round_ = 2 * (n.x + n.y);
+    int first = pass.count.w != 0 ? 0 : 1; // the points within have the first ring
+    int i = int(gl_WorkGroupID.y * 65535u * 64u + gl_GlobalInvocationID.x);
+    if (i >= within + (pass.count.z + 1 - first) * round_) {
+        return;
+    }
+    vec2 off;
+    float larger = 1.0;
+    if (i < within) {
+        off = vec2(i % (n.x + 1), i / (n.x + 1)) - 0.5 * vec2(n);
+    } else {
+        int ring = (i - within) / round_ + first;
+        larger = pow(pass.place.w, float(ring));
+        off = onRing((i - within) % round_) * larger;
+        if (pass.count.w != 0) {
+            vec2 beyond = max(abs(off) - 0.5 * vec2(n), 0.0) * pass.place.z;
+            steady = ring == 0 ? 1.0 : 1.0 - smoothstep(0.0, pass.blend, max(beyond.x, beyond.y));
+        }
+    }
+    vec2 rest = pass.place.xy + off * pass.place.z;
+    float spacing = pass.place.z * larger;
+    vec3 speed;
+    vec3 place = placeOf(rest, spacing, speed);
+    if (steady == 1.0) { // as the marching cubes put the vertices of the liquid there
+        float y = (place.y - pass.low) / pass.apart;
+        place.y = pass.low + (floor(y) + clamp(fract(y), 0.01, 0.99)) * pass.apart;
+    }
+    // How the water round it is bent and pressed together.
+    float h = 0.5 * spacing;
+    vec3 skip;
+    vec3 alongX = (placeOf(rest + vec2(h, 0.0), spacing, skip) - placeOf(rest - vec2(h, 0.0), spacing, skip)) / (2.0 * h);
+    vec3 alongZ = (placeOf(rest + vec2(0.0, h), spacing, skip) - placeOf(rest - vec2(0.0, h), spacing, skip)) / (2.0 * h);
+    vec3 normal = cross(alongZ, alongX);
+    normal = normal.y > 0.0 ? normalize(normal) : vec3(0.0, 1.0, 0.0);
+    float left = alongX.x * alongZ.z - alongX.z * alongZ.x;
+    float foam = 1.0 - smoothstep(sea[SeaCusp] - 0.25, sea[SeaCusp] + 0.05, left);
+    float parts[11] = float[11](place.x, place.y, place.z, normal.x, normal.y, normal.z, speed.x, speed.y, speed.z, foam, spacing);
+    for (int k = 0; k < 11; ++k) vertices[i * 11 + k] = parts[k];
+}
+#endif

@@ -1,0 +1,16 @@
+{
+  "name": "openvdb",
+  "version": "12.0.1",
+  "description": "Sparse volume data structure and tools: the core library, without half floats of OpenEXR (the project builds its own) and without Boost (only delayed loading needs it)",
+  "homepage": "https://www.openvdb.org",
+  "license": "Apache-2.0",
+  "dependencies": [
+    "blosc",
+    "tbb",
+    {
+      "name": "vcpkg-cmake",
+      "host": true
+    },
+    "zlib"
+  ]
+}

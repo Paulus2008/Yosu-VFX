@@ -1,0 +1,71 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// The fragments of each pixel front to back: a merge sort of the list in place, any
+// length without memory of its own. Equal distances go by their colours: the same
+// picture every time, in whatever order the GPU added them.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#include "Scene3D/scene.glsl"
+#include "Scene3D/detail.glsl"
+#include "Scene3D/water.glsl"
+#include "Scene3D/fragments.glsl"
+
+bool before(uint a, uint b) {
+    Fragment x = fragments[a];
+    Fragment y = fragments[b];
+    return x.depth != y.depth ? x.depth > y.depth : x.ba != y.ba ? x.ba < y.ba : x.rg != y.rg ? x.rg < y.rg : x.coverage < y.coverage;
+}
+
+void main() {
+    // view: first row of the band, layer: the row after it.
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) + ivec2(0, pass.view);
+    if (pixel.x >= int(camera.size.x) || pixel.y >= pass.layer) {
+        return;
+    }
+    uint first = heads[headOf(pixel)];
+    if (first == ListEnd || fragments[first].next == ListEnd) {
+        return;
+    }
+    for (uint run = 1u;; run *= 2u) {
+        uint p = first;
+        uint tail = ListEnd;
+        uint merges = 0u;
+        first = ListEnd;
+        while (p != ListEnd) {
+            ++merges;
+            uint q = p;
+            uint left = 0u;
+            while (left < run && q != ListEnd) {
+                ++left;
+                q = fragments[q].next;
+            }
+            uint right = run;
+            while (left > 0u || (right > 0u && q != ListEnd)) {
+                uint taken;
+                if (left == 0u || (right > 0u && q != ListEnd && before(q, p))) {
+                    taken = q;
+                    q = fragments[q].next;
+                    --right;
+                } else {
+                    taken = p;
+                    p = fragments[p].next;
+                    --left;
+                }
+                if (tail == ListEnd) {
+                    first = taken;
+                } else {
+                    fragments[tail].next = taken;
+                }
+                tail = taken;
+            }
+            p = q;
+        }
+        fragments[tail].next = ListEnd;
+        if (merges <= 1u) {
+            break;
+        }
+    }
+    heads[headOf(pixel)] = first;
+}

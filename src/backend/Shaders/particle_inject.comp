@@ -1,0 +1,227 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Particles into a volume, of which only the bricks that hold something are there
+// (Volumes/bricks.glsl):
+//   FX_MARK    each asks for the bricks it comes near
+//   FX_SPLAT   each adds the time it was near a cell during its last step to that cell,
+//              and its velocity by it. Integrated along its way, so the steps of a
+//              particle join without a seam however fast it is.
+//   FX_INJECT  what was gathered becomes smoke, heat, fuel and motion
+// Whole numbers: the sum does not depend on who comes first.
+
+#ifdef FX_INJECT
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 8) in; // a brick
+#else
+layout(local_size_x = 64) in;
+#endif
+
+layout(std430, set = 0, binding = 0) readonly buffer Words { uint words[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Trace { vec4 trace[]; }; // particles.comp
+layout(std430, set = 0, binding = 2) buffer Gathered { int gathered[]; };     // share of the step, velocity x that
+layout(set = 0, binding = 3, rgba16f) uniform image3D scalars;
+layout(set = 0, binding = 4, rgba16f) uniform image3D velocityImage;
+layout(set = 0, binding = 5) uniform sampler3D table;
+#include "Simulation/chunks.glsl"
+#include "Volumes/bricks.glsl"
+layout(std430, set = 0, binding = 6) readonly buffer Bricks {
+    BrickHead head;
+    BrickRow rows[];
+} bricks;
+layout(std430, set = 0, binding = 7) buffer Marks { uint marks[]; };
+
+layout(push_constant) uniform Pass {
+    vec4 origin;  // voxel
+    ivec4 size;   // the first place to do
+    vec4 amounts; // density, temperature, fuel; share of the velocity
+    float radius; // cells
+    float dt;
+    int count;
+    uint base;     // of the system (chunks.glsl)
+    uint span;
+    uint traced;   // where the ways of place 0 are in `trace`
+} pass;
+
+const float Share = 8192.0;
+const float Speed = 256.0;
+
+// Of a cell of the brick in place `slot`.
+int indexOf(int slot, ivec3 p) {
+    ivec3 local = p & (Brick - 1);
+    return ((slot * Brick + local.z) * Brick + local.y) * Brick * 4 + local.x * 4;
+}
+
+#ifndef FX_INJECT
+// The way of a particle in cells, and which part of the step it was there; false: not at all.
+bool wayOf(uint place, out vec3 a, out vec3 b, out vec3 velocity, out float lasted) {
+    vec4 event = trace[pass.traced + place * 2u + 1u];
+    vec4 position = positionAt(pass.base, pass.span, place);
+    vec4 moving = velocityAt(pass.base, pass.span, place);
+    velocity = moving.xyz;
+    lasted = clamp((moving.w > 0.0 ? min(position.w, moving.w) : position.w) - max(event.w, 0.0), 0.0, pass.dt) / pass.dt;
+    a = (trace[pass.traced + place * 2u].xyz - pass.origin.xyz) / pass.origin.w;
+    b = (position.xyz - pass.origin.xyz) / pass.origin.w;
+    vec3 grid = vec3(pass.size.xyz);
+    return event.y != 0.0 && lasted > 0.0 && !any(isnan(a + b)) && !any(lessThan(max(a, b), vec3(-pass.radius))) && !any(greaterThan(min(a, b), grid + pass.radius));
+}
+#endif
+
+#ifdef FX_MARK
+void main() {
+    uint index = gl_WorkGroupID.y * gl_NumWorkGroups.x * 64u + gl_GlobalInvocationID.x;
+    vec3 a;
+    vec3 b;
+    vec3 velocity;
+    float lasted;
+    if (index >= uint(pass.count) || !wayOf(uint(pass.size.w) + index, a, b, velocity, lasted)) {
+        return;
+    }
+    ivec3 across = pass.size.xyz / Brick;
+    int parts = clamp(int(ceil(length(b - a) / 4.0)), 1, 4096);
+    for (int i = 0; i < parts; ++i) {
+        vec3 from = mix(a, b, float(i) / float(parts));
+        vec3 to = mix(a, b, float(i + 1) / float(parts));
+        // One cell more: a face belongs to the cells on both of its sides.
+        ivec3 low = max(ivec3(floor(min(from, to) - pass.radius)) >> 3, ivec3(0));
+        ivec3 high = min((ivec3(floor(max(from, to) + pass.radius)) + 1) >> 3, across - 1);
+        for (int z = low.z; z <= high.z; ++z) {
+            for (int y = low.y; y <= high.y; ++y) {
+                for (int x = low.x; x <= high.x; ++x) {
+                    marks[x + across.x * (y + across.y * z)] = 1u;
+                }
+            }
+        }
+    }
+}
+#endif
+
+#ifdef FX_SPLAT
+// The integral of (1 - (h^2 + s^2) / r^2)^2, c = 1 - h^2 / r^2.
+float upTo(float s, float c, float r2) {
+    float q = s * s / r2;
+    return s * (c * c - c * q * (2.0 / 3.0) + q * q * 0.2);
+}
+
+void main() {
+    uint index = gl_WorkGroupID.y * gl_NumWorkGroups.x * 64u + gl_GlobalInvocationID.x;
+    if (index >= uint(pass.count)) {
+        return;
+    }
+    vec3 a;
+    vec3 b;
+    vec3 velocity;
+    float lasted;
+    if (!wayOf(uint(pass.size.w) + index, a, b, velocity, lasted)) {
+        return;
+    }
+    float r = pass.radius;
+    vec3 d = b - a;
+    float whole = length(d);
+    vec3 way = whole > 1e-3 ? d / whole : vec3(0.0);
+    float r2 = r * r;
+    // Slices across the axis it moves along most, in each the cells it comes near.
+    vec3 most = abs(d);
+    int m = most.x >= most.y && most.x >= most.z ? 0 : most.y >= most.z ? 1 : 2;
+    int u = (m + 1) % 3;
+    int w = (m + 2) % 3;
+    ivec3 beyond = pass.size.xyz;
+    int from = max(int(floor(min(a[m], b[m]) - r)), 0);
+    int to = min(int(floor(max(a[m], b[m]) + r)), beyond[m] - 1);
+    for (int k = from; k <= to; ++k) {
+        float middle = float(k) + 0.5;
+        vec2 ends = vec2(0.0, 1.0);
+        if (abs(d[m]) > 1e-6) {
+            vec2 t = (vec2(middle - r, middle + r) - a[m]) / d[m];
+            ends = clamp(vec2(min(t.x, t.y), max(t.x, t.y)), 0.0, 1.0);
+        }
+        vec3 p0 = a + d * ends.x;
+        vec3 p1 = a + d * ends.y;
+        ivec2 low = ivec2(floor(min(vec2(p0[u], p0[w]), vec2(p1[u], p1[w])) - r));
+        ivec2 high = ivec2(floor(max(vec2(p0[u], p0[w]), vec2(p1[u], p1[w])) + r));
+        low = max(low, ivec2(0));
+        high = min(high, ivec2(beyond[u], beyond[w]) - 1);
+        for (int j = low.y; j <= high.y; ++j) {
+            for (int i = low.x; i <= high.x; ++i) {
+                ivec3 cell;
+                cell[m] = k;
+                cell[u] = i;
+                cell[w] = j;
+                vec3 off = vec3(cell) + 0.5 - a;
+                float near;
+                if (whole > 1e-3) {
+                    float along = dot(off, way);
+                    float c = 1.0 - max(dot(off, off) - along * along, 0.0) / r2;
+                    if (c <= 0.0) {
+                        continue;
+                    }
+                    float reach = r * sqrt(c);
+                    float s0 = clamp(-along, -reach, reach);
+                    float s1 = clamp(whole - along, -reach, reach);
+                    near = (upTo(s1, c, r2) - upTo(s0, c, r2)) / whole;
+                } else {
+                    float c = max(1.0 - dot(off, off) / r2, 0.0);
+                    near = c * c;
+                }
+                near *= lasted;
+                int amount = int(near * Share + 0.5);
+                int slot = amount > 0 ? slotAt(table, cell) : 0;
+                if (slot > 0) {
+                    int at = indexOf(slot, cell);
+                    ivec3 moved = ivec3(round(clamp(velocity, -1000.0, 1000.0) * near * Speed));
+                    atomicAdd(gathered[at], amount);
+                    atomicAdd(gathered[at + 1], moved.x);
+                    atomicAdd(gathered[at + 2], moved.y);
+                    atomicAdd(gathered[at + 3], moved.z);
+                }
+            }
+        }
+    }
+}
+#endif
+
+#ifdef FX_INJECT
+void main() {
+    uint number = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
+    if (number >= bricks.head.used) {
+        return;
+    }
+    int slot = int(bricks.rows[number].slot);
+    ivec3 p = unpackedBrick(bricks.rows[number].brick) * Brick + ivec3(gl_LocalInvocationID);
+    ivec3 spot = atlasOf(slot, p);
+    int at = indexOf(slot, p);
+    float here = float(gathered[at]) / Share;
+    vec4 v = imageLoad(velocityImage, spot);
+    if (v.w > 0.5) {
+        return; // inside a wall
+    }
+    if (here > 0.0) {
+        vec4 value = imageLoad(scalars, spot);
+        value.x += here * pass.amounts.x * pass.dt;
+        value.z += here * pass.amounts.z * pass.dt;
+        value.y = max(value.y, min(here, 1.0) * pass.amounts.y);
+        imageStore(scalars, spot, min(value, 65000.0));
+    }
+    if (pass.amounts.w > 0.0) {
+        bool any_ = false;
+        for (int part = 0; part < 3; ++part) { // a face takes from both of its cells
+            ivec3 q = p;
+            q[part] -= 1;
+            float both = here;
+            float moved = float(gathered[at + 1 + part]) / Speed;
+            int beside = q[part] < 0 ? 0 : (p[part] & (Brick - 1)) > 0 ? slot : slotAt(table, q);
+            if (beside > 0) {
+                int other = indexOf(beside, q);
+                both += float(gathered[other]) / Share;
+                moved += float(gathered[other + 1 + part]) / Speed;
+            }
+            if (both > 1e-4) {
+                v[part] = mix(v[part], moved / both, min(both * 0.5, 1.0) * pass.amounts.w);
+                any_ = true;
+            }
+        }
+        if (any_) {
+            imageStore(velocityImage, spot, v);
+        }
+    }
+}
+#endif

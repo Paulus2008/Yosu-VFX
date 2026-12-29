@@ -1,0 +1,118 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+// What the volumes do to the discs in them (scene3d_particle.frag): for every ray a few
+// knots with the light they have sent until there and the optical depth (minus the
+// logarithm of what they let through). The knots lie where something happens: between two
+// of them is the same share of all that is hidden and sent, however far away the last
+// volume is. Any number of discs finds its place in it: no lists that overflow.
+// The first volumes.count.y slices are the knots, then come their distances, four a texel.
+
+#define FX_COMPUTE
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#include "Scene3D/scene.glsl"
+#include "Scene3D/lists.glsl"
+#include "Scene3D/volumes.glsl"
+#include "Scene3D/shadow.glsl"
+#include "Scene3D/march.glsl"
+
+layout(set = 2, binding = 0, rgba16f) uniform writeonly image3D sight;
+
+// Absorption (1 / m) and own light of all of them, without what shines on them.
+vec2 plainAt(Ray ray, vec3 world) {
+    vec2 all = vec2(0.0);
+    for (int n = 0; n < ray.near.count; ++n) {
+        int i = entryOf(ray.near, n);
+        VolumeRecord v = volumes.items[i];
+        vec4 value = scalarsAt(i, uvOf(i, world));
+        all.x += max(value.x * v.smoke.w, 0.0);
+        if (!isHoldout() && value.w > 0.0 && v.fire.x > 0.0) {
+            all.y += dot(fireOf(value.y, v.fire.y, v.heatLight), vec3(1.0)) * value.w * v.fire.x;
+        }
+    }
+    return all;
+}
+// What a piece behind something that lets `open` through hides, and the light of it that arrives.
+vec2 doneBy(vec2 plain, float length_, inout float open) {
+    float passes = exp(-plain.x * length_);
+    vec2 done = open * vec2(1.0 - passes, plain.y * (plain.x * length_ > 1e-5 ? (1.0 - passes) / plain.x : length_));
+    open *= passes;
+    return done;
+}
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec3 size = imageSize(sight);
+    if (any(greaterThanEqual(p, size.xy))) {
+        return;
+    }
+    int knots = volumes.count.y;
+    vec2 pixel = (vec2(p) + 0.5) / vec2(size.xy) * camera.size.xy;
+    Ray ray = rayOf(pixel);
+    float turn = turnOf(pixel);
+    int most = ray.to > ray.from ? mostPieces(ray) : 0;
+
+    vec2 total = vec2(0.0);
+    float through = 1.0;
+    float t = ray.from;
+    float end = t;
+    for (int i = 0; i < most && through > 1e-4 && nextPiece(ray, t, end); ++i) {
+        total += doneBy(plainAt(ray, ray.eye + ray.way * mix(t, end, turn)), max(end - t, 0.0), through);
+        t = end;
+    }
+    vec2 share = vec2(total.x > 1e-6 ? 1.0 / total.x : 0.0, total.y > 1e-9 ? 1.0 / total.y : 0.0);
+    share *= all(greaterThan(share, vec2(0.0))) ? 0.5 : 1.0;
+
+    vec3 light = vec3(0.0);
+    float open = 1.0;
+    float depth = 0.0;
+    float done = 0.0; // 0..1 of all that happens
+    vec4 places = vec4(0.0);
+    int knot = 0;
+    through = 1.0;
+    t = ray.from;
+    end = t;
+    if (all(equal(share, vec2(0.0)))) {
+        most = 0;
+        t = 65000.0; // nothing there
+    }
+    for (int i = 0; i < most && knot < knots && through > 1e-4 && nextPiece(ray, t, end); ++i) {
+        vec3 world = ray.eye + ray.way * mix(t, end, turn);
+        float from = t;
+        float length_ = max(end - t, 0.0);
+        float more = dot(doneBy(plainAt(ray, world), length_, through), share);
+        if (more <= 0.0) {
+            t = end;
+            continue;
+        }
+        // As the picture sees the piece, cut where a knot lies.
+        float absorbed;
+        vec3 sent;
+        mediaAt(ray, world, absorbed, sent);
+        while (knot < knots && float(knot) <= (done + more) * float(knots - 1)) {
+            float at = from + length_ * clamp((float(knot) / float(knots - 1) - done) / more, 0.0, 1.0);
+            pass_(absorbed, sent, max(at - t, 0.0), light, open);
+            depth += absorbed * max(at - t, 0.0);
+            t = max(at, t);
+            imageStore(sight, ivec3(p, knot), vec4(min(light, 65000.0), min(depth, 65000.0)));
+            places[knot & 3] = min(t, 65000.0);
+            if ((knot & 3) == 3) {
+                imageStore(sight, ivec3(p, knots + knot / 4), places);
+            }
+            ++knot;
+        }
+        pass_(absorbed, sent, max(end - t, 0.0), light, open);
+        depth += absorbed * max(end - t, 0.0);
+        done += more;
+        t = end;
+    }
+    for (; knot < knots; ++knot) {
+        imageStore(sight, ivec3(p, knot), vec4(min(light, 65000.0), min(depth, 65000.0)));
+        places[knot & 3] = min(t, 65000.0);
+        if ((knot & 3) == 3) {
+            imageStore(sight, ivec3(p, knots + knot / 4), places);
+        }
+    }
+}

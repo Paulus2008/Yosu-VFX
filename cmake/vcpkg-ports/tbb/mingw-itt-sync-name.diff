@@ -1,0 +1,9 @@
+diff --git a/include/oneapi/tbb/profiling.h b/include/oneapi/tbb/profiling.h
+--- a/include/oneapi/tbb/profiling.h
++++ b/include/oneapi/tbb/profiling.h
+@@ -135,2 +135,4 @@
+-#if (_WIN32||_WIN64) && !__MINGW32__
++// YosuVFX: tchar is wchar_t on every Windows compiler, MinGW included, so
++// MinGW needs the wide overloads as well (LLVM-MinGW does not build without).
++#if (_WIN32||_WIN64)
+     inline void itt_set_sync_name(void* obj, const wchar_t* name) {

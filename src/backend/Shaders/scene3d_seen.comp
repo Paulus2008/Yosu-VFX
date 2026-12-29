@@ -1,0 +1,56 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// What the camera sees of the opaque surfaces, for the rays of reflection.glsl: colours
+// premultiplied by the share of the pixel they cover, each level the mean of the one
+// before; and the nearest reversed depth of every cell, so a ray crosses in one step
+// what lies free. FX_FIRST: from the samples of the opaque pass.
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+#include "Scene3D/scene.glsl"
+
+#if defined(FX_FIRST) && defined(FX_MULTISAMPLE)
+#define Source sampler2DMS
+layout(constant_id = 0) const int Samples = 4;
+#else
+#define Source sampler2D
+const int Samples = 1;
+#endif
+layout(set = 2, binding = 0) uniform Source colors;
+layout(set = 2, binding = 1) uniform Source depths;
+layout(set = 2, binding = 2, rgba16f) uniform writeonly image2D outColor;
+layout(set = 2, binding = 3, r32f) uniform writeonly image2D outNear;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(outNear);
+    if (any(greaterThanEqual(p, size))) {
+        return;
+    }
+    vec4 color = vec4(0.0);
+    float nearest = 0.0;
+#ifdef FX_FIRST
+    for (int s = 0; s < Samples; ++s) {
+        float depth = texelFetch(depths, p, s).r;
+        if (depth > 0.0) {
+            color += vec4(min(texelFetch(colors, p, s).rgb, 65000.0), 1.0) / float(Samples);
+            nearest = max(nearest, depth);
+        }
+    }
+#else
+    ivec2 before = textureSize(depths, 0);
+    // The last cell of an odd side takes what is left over.
+    ivec2 last = mix(p * 2 + 1, before - 1, equal(p, size - 1));
+    for (int y = p.y * 2; y <= last.y; ++y) {
+        for (int x = p.x * 2; x <= last.x; ++x) {
+            nearest = max(nearest, texelFetch(depths, ivec2(x, y), 0).r);
+        }
+    }
+    for (int i = 0; i < 4; ++i) {
+        color += 0.25 * texelFetch(colors, min(p * 2 + ivec2(i & 1, i >> 1), before - 1), 0);
+    }
+#endif
+    imageStore(outColor, p, color);
+    imageStore(outNear, p, vec4(nearest));
+}

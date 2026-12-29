@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Package>
+    <DisplayName>Yosu VFX</DisplayName>
+    <Description>Free and open source, in an early phase: editing, compositing, 3D, simulation, color and sound in one program.</Description>
+    <Version>@PROJECT_VERSION@</Version>
+    <ReleaseDate>@FX_RELEASE_DATE@</ReleaseDate>
+    <Licenses>
+        <License name="License, Terms of Use and Disclaimer" file="AcceptedTerms.txt"/>
+    </Licenses>
+    <Script>install.qs</Script>
+    <UserInterfaces>
+        <UserInterface>options.ui</UserInterface>
+    </UserInterfaces>
+    <Translations>
+        <Translation>de.qm</Translation>
+    </Translations>
+    <ForcedInstallation>true</ForcedInstallation>
+    <RequiresAdminRights>false</RequiresAdminRights>
+</Package>

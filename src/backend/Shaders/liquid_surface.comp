@@ -1,0 +1,571 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// The surface of a liquid as triangles (RenderCore/Liquid/LiquidMesher.h).
+//
+// Every particle spreads its volume over the points of a lattice, further along the
+// surface than across it (anisotropic kernels after Yu and Turk): there is liquid where
+// more than half is full. What lies below a narrow band says the solver. The field is
+// smoothed, then the marching cubes go through it; each point of the lattice owns the
+// vertices on the three edges that begin there, so the mesh is closed. Only blocks of 8^3
+// points near particles are gone through.
+//
+//   FX_MARK       blocks with particles
+//   FX_WET        and those where a wall touches the liquid below a narrow band
+//   FX_ACTIVE     and their neighbours, counted
+//   FX_LIST       the list of blocks
+//   FX_MOMENTS    how the particles of a cell of the solver lie
+//   FX_SPLAT      their volume onto the points
+//   FX_FIELD      half of a point less what is full: negative inside
+//   FX_SMOOTH     a round of smoothing
+//   FX_SHORE      near the sides it is the sea that goes on outside (ocean.comp, FX_SHEET)
+//   FX_BORDER     the points beyond the walls: the surface ends exactly there
+//   FX_COUNT      vertices and triangles of each part of a block
+//   FX_SCAN       their sums
+//   FX_VERTICES   place, normal, velocity, how much it foams, metres to the next
+//   FX_TRIANGLES
+
+#if defined(FX_MARK) || defined(FX_WET) || defined(FX_MOMENTS) || defined(FX_SPLAT) || defined(FX_ACTIVE) || defined(FX_LIST) || defined(FX_SCAN)
+layout(local_size_x = 256) in;
+#else
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+#endif
+
+#include "Simulation/liquid.glsl"
+
+// `pass.range`: points of the lattice (multiples of 8), points a cell.
+layout(std430, set = 0, binding = 18) buffer Field { int field_[]; };   // whole numbers, then floats
+layout(std430, set = 0, binding = 19) buffer Other { int other_[]; };   // the same, then the first vertex of a point
+layout(std430, set = 0, binding = 20) buffer Moments { int moments[]; }; // 10 a cell of the solver
+layout(std430, set = 0, binding = 21) buffer Mesh { uint mesh[]; };
+layout(std430, set = 0, binding = 22) buffer Vertices { float vertices[]; }; // OceanWaves::VertexFloats each
+layout(std430, set = 0, binding = 23) buffer Indices { uint indices[]; };
+layout(std430, set = 0, binding = 24) readonly buffer Table { uint table_[]; }; // by corners inside: triangles, then edges of 4 bits
+
+const int MeshBlocks = 0; // of `mesh`
+const int MeshVertices = 1;
+const int MeshTriangles = 2;
+const int MeshBlockArguments = 4;
+const int MeshPartArguments = 8;
+const int MeshLists = 16;
+const float FullUnit = 4194304.0;
+const float PlaceUnit = 4096.0;
+
+ivec3 lattice() { return pass.range.xyz; }
+int pointAt(ivec3 p) { return p.x + lattice().x * (p.y + lattice().y * p.z); }
+ivec3 last() { return pass.inner.xyz * pass.range.w + 1; } // the points beyond the upper walls
+ivec3 meshAcross() { return lattice() / 8; }
+int meshTotal() { return meshAcross().x * meshAcross().y * meshAcross().z; }
+int meshBlock(ivec3 b) { return b.x + meshAcross().x * (b.y + meshAcross().y * b.z); }
+// Marks, whether and where a block is in the list, the list, sums of these, then of every
+// part of a listed block its vertices and triangles, and sums of those.
+int flagsAt() { return MeshLists + meshTotal(); }
+int listAt() { return MeshLists + 2 * meshTotal(); }
+int listSumsAt() { return MeshLists + 3 * meshTotal(); }
+int partsOfMeshAt() { return listSumsAt() + meshTotal() / 256 + 1; }
+int partSumsAt() { return partsOfMeshAt() + 16 * meshTotal(); }
+bool isListed(ivec3 p) { return (mesh[flagsAt() + meshBlock(p / 8)] & 1u) != 0u; }
+vec3 cellPlace(vec3 p) { return (p - 0.5) / float(pass.range.w); } // in cells of the solver
+
+bool listedPoint(out ivec3 p, out uint part) {
+    part = gl_WorkGroupID.y * 512u + gl_WorkGroupID.x;
+    if ((part >> 3) >= mesh[MeshBlocks]) {
+        p = ivec3(0);
+        return false;
+    }
+    int b = int(mesh[listAt() + int(part >> 3)]);
+    ivec3 across = meshAcross();
+    ivec3 block = ivec3(b % across.x, b / across.x % across.y, b / (across.x * across.y));
+    p = block * 8 + ivec3(part & 1u, (part >> 1) & 1u, (part >> 2) & 1u) * 4 + ivec3(gl_LocalInvocationID);
+    return true;
+}
+
+// Where nothing has been written the solver knows.
+float farValue(ivec3 p) {
+    vec3 middle = cellPlace(vec3(p / 8 * 8) + 3.5);
+    return levelAt(ivec3(floor(middle))) < 0.0 ? -0.5 : 0.5;
+}
+ivec3 mirrored(ivec3 p) {
+    p = mix(p, 1 - p, lessThan(p, ivec3(1)));
+    return mix(p, 2 * last() - 1 - p, greaterThanEqual(p, last()));
+}
+float fieldAt3(ivec3 p) { // of a point on the lattice, those beyond the walls too
+    p = clamp(p, ivec3(0), last());
+    return isListed(p) ? intBitsToFloat(field_[pointAt(p)]) : farValue(p);
+}
+
+#ifdef FX_MARK
+void main() {
+    uint i;
+    if (!listedParticle(gl_WorkGroupID, gl_LocalInvocationID.x, i)) {
+        return;
+    }
+    ivec3 p = clamp(ivec3(floor(placeOf(i) * float(pass.range.w))) + 1, ivec3(1), last() - 1);
+    mesh[MeshLists + meshBlock(p / 8)] = 1u;
+}
+#endif
+
+#ifdef FX_WET
+void main() {
+    int b = int(gl_GlobalInvocationID.x);
+    ivec3 across = meshAcross();
+    if (b >= meshTotal()) {
+        return;
+    }
+    ivec3 low = ivec3(b % across.x, b / across.x % across.y, b / (across.x * across.y)) * 8;
+    for (int axis = 0; axis < 3; ++axis) {
+        for (int side = 0; side < 2; ++side) {
+            int wall = side == 0 ? 1 : last()[axis] - 1;
+            if (wall < low[axis] || wall >= low[axis] + 8) continue;
+            for (int k = 0; k < 16; ++k) {
+                ivec3 p = low;
+                p[axis] = wall;
+                p[(axis + 1) % 3] += (k & 3) * 2 + 1;
+                p[(axis + 2) % 3] += (k >> 2) * 2 + 1;
+                if (all(lessThan(p, last())) && levelAt(ivec3(floor(cellPlace(vec3(p))))) < 0.0) {
+                    mesh[MeshLists + b] = 1u;
+                    return;
+                }
+            }
+        }
+    }
+}
+#endif
+
+#ifdef FX_ACTIVE
+shared uint sums[256];
+void main() {
+    int b = int(gl_GlobalInvocationID.x);
+    ivec3 across = meshAcross();
+    uint i = gl_LocalInvocationID.x;
+    uint own = 0u;
+    if (b < meshTotal()) {
+        ivec3 at = ivec3(b % across.x, b / across.x % across.y, b / (across.x * across.y));
+        for (int k = 0; k < 27; ++k) {
+            ivec3 q = at + ivec3(k % 3, k / 3 % 3, k / 9) - 1;
+            if (all(greaterThanEqual(q, ivec3(0))) && all(lessThan(q, across))) {
+                own |= mesh[MeshLists + meshBlock(q)];
+            }
+        }
+    }
+    sums[i] = own;
+    barrier();
+    for (uint span = 1u; span < 256u; span *= 2u) {
+        if ((i & span) != 0u) {
+            sums[i] += sums[(i & ~(span * 2u - 1u)) + span - 1u];
+        }
+        barrier();
+    }
+    if (b < meshTotal()) {
+        mesh[flagsAt() + b] = (sums[i] - own) << 1 | own;
+    }
+    if (i == 255u) {
+        mesh[listSumsAt() + int(gl_WorkGroupID.x)] = sums[255];
+    }
+}
+#endif
+
+#ifdef FX_LIST
+void main() {
+    if (pass.number == 0) {
+        if (gl_GlobalInvocationID.x == 0u) {
+            uint sum = 0u;
+            for (int g = 0; g < (meshTotal() + 255) / 256; ++g) {
+                uint own = mesh[listSumsAt() + g];
+                mesh[listSumsAt() + g] = sum;
+                sum += own;
+            }
+            mesh[MeshBlocks] = sum;
+            mesh[MeshBlockArguments] = sum > 0u ? 512u : 0u;
+            mesh[MeshBlockArguments + 1] = (sum + 63u) / 64u;
+            mesh[MeshBlockArguments + 2] = 1u;
+            uint groups = (sum * 8u + 255u) / 256u; // of parts
+            mesh[MeshPartArguments] = min(groups, 256u);
+            mesh[MeshPartArguments + 1] = (groups + 255u) / 256u;
+            mesh[MeshPartArguments + 2] = 1u;
+        }
+        return;
+    }
+    int b = int(gl_GlobalInvocationID.x);
+    if (b < meshTotal()) {
+        uint own = mesh[flagsAt() + b];
+        if ((own & 1u) != 0u) {
+            mesh[listAt() + int(mesh[listSumsAt() + b / 256] + (own >> 1))] = uint(b);
+        }
+    }
+}
+#endif
+
+#ifdef FX_MOMENTS
+void main() {
+    uint i;
+    if (!listedParticle(gl_WorkGroupID, gl_LocalInvocationID.x, i)) {
+        return;
+    }
+    vec3 at = placeOf(i);
+    ivec3 p = clamp(ivec3(floor(at)), ivec3(0), pass.inner.xyz - 1);
+    vec3 x = at - vec3(p) - 0.5;
+    int to = cellAt(p);
+    int n = cells();
+    float parts[9] = float[9](x.x, x.y, x.z, x.x * x.x, x.y * x.y, x.z * x.z, x.x * x.y, x.x * x.z, x.y * x.z);
+    atomicAdd(moments[to], 1);
+    for (int k = 0; k < 9; ++k) {
+        atomicAdd(moments[to + (k + 1) * n], int(round(parts[k] * PlaceUnit)));
+    }
+}
+#endif
+
+#ifdef FX_SPLAT
+// a: radius in cells, stretch, cells^3 a particle fills
+// The shape of its surroundings: as much longer along the liquid as that is flat there.
+float surroundings(vec3 at, out mat3 shape) {
+    ivec3 own = clamp(ivec3(floor(at)), ivec3(0), pass.inner.xyz - 1);
+    vec3 t = at - vec3(own) - 0.5;
+    vec3 w[3] = vec3[3](0.5 * (0.5 - t) * (0.5 - t), 0.75 - t * t, 0.5 * (0.5 + t) * (0.5 + t));
+    float count = 0.0;
+    vec3 mean = vec3(0.0);
+    mat3 second = mat3(0.0);
+    int n = cells();
+    for (int k = 0; k < 27; ++k) {
+        ivec3 o = ivec3(k % 3, k / 3 % 3, k / 9);
+        ivec3 p = own + o - 1;
+        if (!isInside(p)) continue;
+        int from = cellAt(p);
+        int found = moments[from];
+        if (found == 0) continue;
+        float weight = w[o.x].x * w[o.y].y * w[o.z].z;
+        float c = float(found);
+        vec3 sum = vec3(moments[from + n], moments[from + 2 * n], moments[from + 3 * n]) / PlaceUnit;
+        vec3 square = vec3(moments[from + 4 * n], moments[from + 5 * n], moments[from + 6 * n]) / PlaceUnit;
+        vec3 mixed = vec3(moments[from + 7 * n], moments[from + 8 * n], moments[from + 9 * n]) / PlaceUnit; // xy xz yz
+        vec3 d = vec3(p) + 0.5 - at; // from the particle to the middle of the cell
+        count += weight * c;
+        mean += weight * (sum + c * d);
+        second[0][0] += weight * (square.x + 2.0 * sum.x * d.x + c * d.x * d.x);
+        second[1][1] += weight * (square.y + 2.0 * sum.y * d.y + c * d.y * d.y);
+        second[2][2] += weight * (square.z + 2.0 * sum.z * d.z + c * d.z * d.z);
+        second[0][1] += weight * (mixed.x + sum.x * d.y + sum.y * d.x + c * d.x * d.y);
+        second[0][2] += weight * (mixed.y + sum.x * d.z + sum.z * d.x + c * d.x * d.z);
+        second[1][2] += weight * (mixed.z + sum.y * d.z + sum.z * d.y + c * d.y * d.z);
+    }
+    second[1][0] = second[0][1];
+    second[2][0] = second[0][2];
+    second[2][1] = second[1][2];
+    count = max(count, 1e-3);
+    mean /= count;
+    shape = second / count - outerProduct(mean, mean);
+    return count;
+}
+void main() {
+    uint i;
+    if (!listedParticle(gl_WorkGroupID, gl_LocalInvocationID.x, i)) {
+        return;
+    }
+    vec3 at = placeOf(i);
+    float detail = float(pass.range.w);
+    mat3 shape = mat3(1.0);
+    float crowd = surroundings(at, shape) * pass.a[2] * 8.0; // about 8 in the middle of the liquid
+    float together = smoothstep(1.2, 2.5, crowd);
+    float even = (shape[0][0] + shape[1][1] + shape[2][2]) / 3.0;
+    float stretch = pass.a[1] * together;
+    shape = even > 1e-4 ? shape * (stretch / even) + mat3(1.0 - 0.9 * stretch) : mat3(1.0);
+    shape /= pow(max(determinant(shape), 1e-6), 1.0 / 3.0);
+    mat3 back = inverse(shape);
+    // A drop by itself is as large as it takes to meet a point.
+    float drop = 0.9 / detail * 1.0607;
+    float radius = mix(drop, pass.a[0], together);
+    float thin = clamp(3.5 / crowd, 1.0, 2.0); // a sheet of a few particles stays whole
+    float most = mix(1.0, thin * pass.a[2] / (0.63831 * pass.a[0] * pass.a[0] * pass.a[0]), together);
+    vec3 reach = min(radius * sqrt(vec3(shape[0][0], shape[1][1], shape[2][2])), vec3(7.0 / detail));
+    ivec3 low = ivec3(ceil((at - reach) * detail + 0.5));
+    ivec3 high = ivec3(floor((at + reach) * detail + 0.5));
+    ivec3 end = last();
+    for (int z = low.z; z <= high.z; ++z) {
+        for (int y = low.y; y <= high.y; ++y) {
+            for (int x = low.x; x <= high.x; ++x) {
+                vec3 r = cellPlace(vec3(x, y, z)) - at;
+                float q = 1.0 - dot(r, back * r) / (radius * radius);
+                if (q <= 0.0) continue;
+                ivec3 p = mirrored(ivec3(x, y, z)); // a wall is like more of the same
+                if (any(lessThan(p, ivec3(1))) || any(greaterThanEqual(p, end))) continue;
+                atomicAdd(field_[pointAt(p)], int(round(most * q * q * q * FullUnit)));
+            }
+        }
+    }
+}
+#endif
+
+#ifdef FX_FIELD
+void main() {
+    ivec3 p;
+    uint part;
+    if (!listedPoint(p, part)) {
+        return;
+    }
+    int at = pointAt(p);
+    if (any(lessThan(p, ivec3(1))) || any(greaterThanEqual(p, last()))) {
+        field_[at] = other_[at] = floatBitsToInt(0.5);
+        return;
+    }
+    float full = min(float(field_[at]) / FullUnit, 1.0);
+    // Deep down; `level` is that before the last part of the step.
+    vec3 place = cellPlace(vec3(p));
+    float deep = pass.band > 0.0 ? pass.band - 1.0 : 2.0;
+    float level_ = levelOf(place - flowOf(place) * headFloat(LastStep) / pass.origin.w);
+    full = max(full, clamp(-level_ - deep, 0.0, 1.0));
+    field_[at] = floatBitsToInt(0.5 - full);
+}
+#endif
+
+#ifdef FX_SMOOTH
+// `number`: from `field_` into `other_`, or back. a: how much (negative: undoes the shrinking)
+float read(ivec3 p) {
+    p = mirrored(p);
+    if (!isListed(p)) return farValue(p);
+    return intBitsToFloat(pass.number == 0 ? field_[pointAt(p)] : other_[pointAt(p)]);
+}
+void main() {
+    ivec3 p;
+    uint part;
+    if (!listedPoint(p, part) || any(lessThan(p, ivec3(1))) || any(greaterThanEqual(p, last()))) {
+        return;
+    }
+    float own = read(p);
+    float mean = (read(p + ivec3(1, 0, 0)) + read(p - ivec3(1, 0, 0)) + read(p + ivec3(0, 1, 0)) + read(p - ivec3(0, 1, 0)) + read(p + ivec3(0, 0, 1)) +
+                  read(p - ivec3(0, 0, 1))) / 6.0;
+    int value = floatBitsToInt(own + pass.a[0] * (mean - own));
+    if (pass.number == 0) {
+        other_[pointAt(p)] = value;
+    } else {
+        field_[pointAt(p)] = value;
+    }
+}
+#endif
+
+#ifdef FX_SHORE
+void main() {
+    ivec3 p;
+    uint part;
+    if (!listedPoint(p, part) || any(greaterThan(p, last()))) {
+        return;
+    }
+    vec3 place = cellPlace(vec3(p));
+    // The outermost points belong to the sea alone.
+    float share = any(lessThan(p.xz, ivec2(3))) || any(greaterThan(p.xz, last().xz - 3)) ? 1.0 : seaShare(place);
+    if (share <= 0.0) {
+        return;
+    }
+    vec3 world = worldOf(place);
+    float apart = pass.origin.w / float(pass.range.w);
+    float own = clamp(0.25 * (world.y - seaHeight(world.xz, apart)) / apart, -0.5, 0.5);
+    field_[pointAt(p)] = floatBitsToInt(share >= 1.0 ? own : mix(fieldAt3(clamp(p, ivec3(1), last() - 1)), own, share));
+}
+#endif
+
+#ifdef FX_BORDER
+void main() {
+    ivec3 p;
+    uint part;
+    if (hasSea()) { // open to it
+        if (listedPoint(p, part) && all(lessThanEqual(p, last())) && (p.y == 0 || p.y == last().y)) {
+            float beside = fieldAt3(mirrored(p));
+            field_[pointAt(p)] = floatBitsToInt(p.y == 0 ? beside : max(abs(beside), 1e-3));
+        }
+        return;
+    }
+    if (!listedPoint(p, part) || any(greaterThan(p, last())) || (all(greaterThanEqual(p, ivec3(1))) && all(lessThan(p, last())))) {
+        return;
+    }
+    field_[pointAt(p)] = floatBitsToInt(max(abs(fieldAt3(mirrored(p))), 1e-3));
+}
+#endif
+
+#if defined(FX_COUNT) || defined(FX_VERTICES) || defined(FX_TRIANGLES)
+bool isIn(ivec3 p) { return fieldAt3(p) < 0.0; }
+// The edges from a point on that the surface crosses, a bit each.
+uint crossedFrom(ivec3 p) {
+    if (any(greaterThan(p, last()))) return 0u;
+    bool own = isIn(p);
+    uint crossed = 0u;
+    for (int axis = 0; axis < 3; ++axis) {
+        if (p[axis] < last()[axis] && isIn(p + axisOf(axis)) != own) crossed |= 1u << axis;
+    }
+    return crossed;
+}
+uint cornersOf(ivec3 p) { // of the cube from a point on
+    if (any(greaterThanEqual(p, last()))) return 0u;
+    uint corners = 0u;
+    for (int c = 0; c < 8; ++c) {
+        if (isIn(p + ivec3(c & 1, (c >> 1) & 1, c >> 2))) corners |= 1u << c;
+    }
+    return corners;
+}
+shared uint counts[64];
+#endif
+
+#ifdef FX_COUNT
+shared uint faces[64];
+void main() {
+    ivec3 p;
+    uint part;
+    bool there = listedPoint(p, part);
+    uint i = gl_LocalInvocationIndex;
+    counts[i] = there ? uint(bitCount(crossedFrom(p))) : 0u;
+    faces[i] = there ? table_[cornersOf(p) * 8u] : 0u;
+    barrier();
+    if (i == 0u && there) {
+        uvec2 sum = uvec2(0u);
+        for (int k = 0; k < 64; ++k) sum += uvec2(counts[k], faces[k]);
+        mesh[partsOfMeshAt() + int(part) * 2] = sum.x;
+        mesh[partsOfMeshAt() + int(part) * 2 + 1] = sum.y;
+    }
+}
+#endif
+
+#ifdef FX_SCAN
+// `number` 0: within 256 parts, 1: the sums of these, 2: added
+shared uvec2 sums[256];
+void main() {
+    int parts = int(mesh[MeshBlocks]) * 8;
+    int groups = (parts + 255) / 256;
+    uint i = gl_LocalInvocationID.x;
+    if (pass.number == 1) {
+        if (i == 0u && gl_WorkGroupID == uvec3(0u)) {
+            uvec2 sum = uvec2(0u);
+            for (int g = 0; g < groups; ++g) {
+                uvec2 own = uvec2(mesh[partSumsAt() + g * 2], mesh[partSumsAt() + g * 2 + 1]);
+                mesh[partSumsAt() + g * 2] = sum.x;
+                mesh[partSumsAt() + g * 2 + 1] = sum.y;
+                sum += own;
+            }
+            mesh[MeshVertices] = sum.x;
+            mesh[MeshTriangles] = sum.y;
+        }
+        return;
+    }
+    int group = int(gl_WorkGroupID.y * 256u + gl_WorkGroupID.x);
+    int part = group * 256 + int(i);
+    int at = partsOfMeshAt() + part * 2;
+    if (pass.number == 2) {
+        if (part < parts) {
+            mesh[at] += mesh[partSumsAt() + group * 2];
+            mesh[at + 1] += mesh[partSumsAt() + group * 2 + 1];
+        }
+        return;
+    }
+    uvec2 own = part < parts ? uvec2(mesh[at], mesh[at + 1]) : uvec2(0u);
+    sums[i] = own;
+    barrier();
+    for (uint span = 1u; span < 256u; span *= 2u) {
+        if ((i & span) != 0u) {
+            sums[i] += sums[(i & ~(span * 2u - 1u)) + span - 1u];
+        }
+        barrier();
+    }
+    if (part < parts) {
+        mesh[at] = sums[i].x - own.x;
+        mesh[at + 1] = sums[i].y - own.y;
+    }
+    if (i == 255u && group < groups) {
+        mesh[partSumsAt() + group * 2] = sums[255].x;
+        mesh[partSumsAt() + group * 2 + 1] = sums[255].y;
+    }
+}
+#endif
+
+#ifdef FX_VERTICES
+vec3 slopeAt(ivec3 p) {
+    return vec3(fieldAt3(p + ivec3(1, 0, 0)) - fieldAt3(p - ivec3(1, 0, 0)), fieldAt3(p + ivec3(0, 1, 0)) - fieldAt3(p - ivec3(0, 1, 0)),
+                fieldAt3(p + ivec3(0, 0, 1)) - fieldAt3(p - ivec3(0, 0, 1)));
+}
+// How much the surface turns away a few voxels around, 1 / voxel. Closer the steps of the lattice
+// itself would be seen: rows of foam along every slope.
+float bentAt(vec3 at, vec3 normal) {
+    vec3 across = normalize(cross(normal, abs(normal.y) < 0.9 ? vec3(0, 1, 0) : vec3(1, 0, 0)));
+    vec3 ways[2] = vec3[](across, cross(normal, across));
+    float sum = 0.0;
+    for (int far = 2; far <= 4; ++far) {
+        for (int k = 0; k < 2; ++k) {
+            vec3 ahead = slopeAt(ivec3(round(at + ways[k] * float(far))));
+            vec3 behind = slopeAt(ivec3(round(at - ways[k] * float(far))));
+            if (dot(ahead, ahead) > 1e-12 && dot(behind, behind) > 1e-12) {
+                sum += dot(normalize(ahead) - normalize(behind), ways[k]) / float(2 * far);
+            }
+        }
+    }
+    return sum / 3.0;
+}
+void main() {
+    ivec3 p;
+    uint part;
+    bool there = listedPoint(p, part);
+    uint i = gl_LocalInvocationIndex;
+    uint crossed = there ? crossedFrom(p) : 0u;
+    counts[i] = uint(bitCount(crossed));
+    barrier();
+    if (!there) {
+        return;
+    }
+    uint index = mesh[partsOfMeshAt() + int(part) * 2];
+    for (uint k = 0u; k < i; ++k) index += counts[k];
+    other_[pointAt(p)] = int(index);
+    float own = fieldAt3(p);
+    for (int axis = 0; axis < 3; ++axis) {
+        if ((crossed & (1u << axis)) == 0u) continue;
+        ivec3 q = p + axisOf(axis);
+        float t = clamp(own / (own - fieldAt3(q)), 0.01, 0.99); // no triangle without a size
+        vec3 place = cellPlace(mix(vec3(p), vec3(q), t));
+        vec3 slope = mix(slopeAt(p), slopeAt(q), t);
+        float steep = length(slope);
+        vec3 normal = steep > 1e-9 ? slope / steep : vec3(axisOf(axis)) * (own < 0.0 ? 1.0 : -1.0);
+        vec3 velocity = flowOf(clamp(place, vec3(0.0), vec3(pass.inner.xyz)));
+        vec3 world = worldOf(place);
+        // Fast crests: as much as the surface bends outwards there.
+        float bent = bentAt(mix(vec3(p), vec3(q), t), normal) * float(pass.range.w);
+        uint to = index * 11u;
+        if (to + 11u > uint(vertices.length())) return;
+        float foam = smoothstep(1.0, 5.0, length(velocity)) * smoothstep(0.1, 0.6, bent);
+        if (hasSea()) {
+            float share = seaShare(place);
+            velocity = share > 0.0 ? mix(velocity, seaSpeedAt(place), share) : velocity;
+            foam *= 1.0 - share;
+        }
+        vertices[to + 9] = foam;
+        vertices[to + 10] = pass.origin.w / float(pass.range.w);
+        for (int c = 0; c < 3; ++c) {
+            vertices[to + c] = world[c];
+            vertices[to + 3 + c] = normal[c];
+            vertices[to + 6 + c] = velocity[c];
+        }
+        ++index;
+    }
+}
+#endif
+
+#ifdef FX_TRIANGLES
+void main() {
+    ivec3 p;
+    uint part;
+    bool there = listedPoint(p, part);
+    uint i = gl_LocalInvocationIndex;
+    uint corners = there ? cornersOf(p) : 0u;
+    uint own = table_[corners * 8u];
+    counts[i] = own;
+    barrier();
+    if (own == 0u) {
+        return;
+    }
+    uint index = mesh[partsOfMeshAt() + int(part) * 2 + 1];
+    for (uint k = 0u; k < i; ++k) index += counts[k];
+    if (index * 3u + own * 3u > uint(indices.length())) {
+        return;
+    }
+    for (uint k = 0u; k < own * 3u; ++k) {
+        uint edge = table_[corners * 8u + 1u + (k >> 3)] >> ((k & 7u) * 4u) & 15u;
+        int axis = int(edge >> 2);
+        ivec3 q = p + axisOf((axis + 1) % 3) * int(edge & 1u) + axisOf((axis + 2) % 3) * int((edge >> 1) & 1u);
+        uint before_ = crossedFrom(q) & ((1u << axis) - 1u);
+        indices[index * 3u + k] = uint(other_[pointAt(q)] + bitCount(before_));
+    }
+}
+#endif

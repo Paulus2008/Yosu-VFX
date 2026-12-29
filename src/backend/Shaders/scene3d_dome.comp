@@ -1,0 +1,79 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// The environment light as DomeLights parallel lights that together shine as it does:
+// where it is bright they are many and small, elsewhere few and wide. Each gets its row
+// of the shadow maps (ShadowRecord). A light is found from the whole picture down to a
+// pixel, at every step into one of four quarters by how bright they are, so even a sun
+// of a single pixel casts from where it stands.
+
+#define FX_DOME
+layout(local_size_x = 32) in; // DomeLights
+
+#include "Scene3D/scene.glsl"
+
+layout(set = 0, binding = 7) uniform sampler2D environmentPicture; // lat-long
+
+vec3 seen(vec2 uv, vec2 grid) {
+    vec2 size = vec2(textureSize(environmentPicture, 0));
+    return max(textureLod(environmentPicture, uv, log2(max(max(size.x / grid.x, size.y / grid.y), 1.0))).rgb, 0.0);
+}
+
+// The square root: a sun does not take the lights of the whole sky.
+float weightOf(vec2 cell, vec2 grid) {
+    vec2 uv = (cell + 0.5) / grid;
+    return sqrt(dot(seen(uv, grid), vec3(0.2126, 0.7152, 0.0722))) * sin(Pi * uv.y) + 1e-6;
+}
+
+// Which of two, and `r` as a new even number.
+float side(float first, float second, inout float r) {
+    float share = first / (first + second);
+    if (r < share) {
+        r /= share;
+        return 0.0;
+    }
+    r = min((r - share) / (1.0 - share), 0.99999);
+    return 1.0;
+}
+
+void main() {
+    int index = int(gl_GlobalInvocationID.x);
+    vec3 centre = vec3(pass.jitter, intBitsToFloat(pass.view));
+    float radius = intBitsToFloat(pass.layer);
+
+    vec2 r = vec2((float(index) + 0.5) / float(DomeLights), float(bitfieldReverse(uint(index))) * 2.3283064365386963e-10);
+    vec2 grid = vec2(2.0, 1.0);
+    float left = weightOf(vec2(0.0), grid);
+    float right = weightOf(vec2(1.0, 0.0), grid);
+    vec2 cell = vec2(side(left, right, r.x), 0.0);
+    float chance = (cell.x == 0.0 ? left : right) / (left + right);
+    float finest = min(float(textureSize(environmentPicture, 0).x), 4096.0);
+    while (grid.x < finest) {
+        grid *= 2.0;
+        cell *= 2.0;
+        float w[4];
+        for (int c = 0; c < 4; ++c) {
+            w[c] = weightOf(cell + vec2(c & 1, c >> 1), grid);
+        }
+        float x = side(w[0] + w[2], w[1] + w[3], r.x);
+        int column = int(x);
+        float y = side(w[column], w[column + 2], r.y);
+        chance *= w[column + 2 * int(y)] / (w[0] + w[1] + w[2] + w[3]);
+        cell += vec2(x, y);
+    }
+    vec2 uv = (cell + r) / grid;
+    float sine = sin(Pi * uv.y);
+    float share = 2.0 * Pi / grid.x * Pi / grid.y * sin(Pi * (cell.y + 0.5) / grid.y) / (float(DomeLights) * chance); // of the sphere, sr
+
+    float around = (uv.x - 0.5) * 2.0 * Pi;
+    vec3 toLight = normalize(transpose(mat3(camera.environmentFromWorld)) * vec3(sine * sin(around), cos(Pi * uv.y), -sine * cos(around)));
+    vec3 across = normalize(cross(abs(toLight.y) < 0.9 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), toLight));
+    vec3 along = cross(toLight, across);
+    ShadowRecord light;
+    light.viewProjection = transpose(mat4(vec4(across, -dot(across, centre)) / radius, vec4(along, -dot(along, centre)) / radius,
+                                          vec4(toLight, radius - dot(toLight, centre)) / (2.0 * radius), vec4(0.0, 0.0, 0.0, 1.0)));
+    light.shape = vec4(float(DomeTexels), 2.0 * radius / float(DomeTexels), 0.0, 2.0 * radius);
+    light.toLight = vec4(toLight, clamp(sqrt(share / Pi), 0.003, 0.5));
+    light.color = vec4(seen(uv, grid) * share / Pi, 0.0);
+    shadowViews[camera.display.z + index] = light;
+}

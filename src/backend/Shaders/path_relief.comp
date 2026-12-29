@@ -1,0 +1,38 @@
+#version 450
+
+// The points of a card its depth map moves, with their normals, as scene3d_mesh.vert
+// places them: rays need them as a mesh.
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) uniform sampler2D depthMap;
+layout(std430, set = 0, binding = 1) buffer Points { float values[]; }; // positions, then normals
+layout(std430, set = 0, binding = 2) readonly buffer Uvs { float uvs[]; };
+layout(push_constant) uniform Pass {
+    vec4 relief; // strength, cell of the grid
+    int points;
+    int isDistance;
+} pass_;
+
+float reliefAt(vec2 uv) {
+    vec4 value = textureLod(depthMap, vec2(uv.x, 1.0 - uv.y), 0.0);
+    return pass_.isDistance != 0 ? -pass_.relief.x * value.r * step(0.5, value.a) : pass_.relief.x * value.r;
+}
+
+void main() {
+    int at = int(gl_GlobalInvocationID.x);
+    if (at >= pass_.points) {
+        return;
+    }
+    vec2 uv = vec2(uvs[at * 2], uvs[at * 2 + 1]);
+    vec2 cell = pass_.relief.yz;
+    vec2 low = max(uv - cell, 0.0);
+    vec2 high = min(uv + cell, 1.0);
+    float dx = reliefAt(vec2(high.x, uv.y)) - reliefAt(vec2(low.x, uv.y));
+    float dy = reliefAt(vec2(uv.x, high.y)) - reliefAt(vec2(uv.x, low.y));
+    vec3 normal = normalize(vec3(-dx / (high.x - low.x), -dy / (high.y - low.y), 1.0));
+    values[at * 3 + 2] += reliefAt(uv);
+    int n = (pass_.points + at) * 3;
+    values[n] = normal.x;
+    values[n + 1] = normal.y;
+    values[n + 2] = normal.z;
+}

@@ -1,0 +1,574 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// The grid of a liquid (Simulation/liquid.glsl), but for its pressure.
+//
+//   FX_EMIT     what a source fills
+//   FX_WEIGH    how much there is, with what lies below a narrow band
+//   FX_SEED     new particles where that gets into it
+//   FX_MARK     blocks with liquid of the grid alone
+//   FX_ACTIVE   marks and their neighbours, counted
+//   FX_LIST     the list of blocks
+//   FX_CLEAR    the particles have written nothing yet
+//   FX_SOLID    distance to the colliders
+//   FX_CARRY    the flow and the level of a narrow band, carried by the flow
+//   FX_COMBINE  the flow and the level the particles make
+//   FX_DEEPEN   how deep it is below the surface
+//   FX_CURL     the rotation of the flow
+//   FX_FORCE    gravity, forces, vorticity confinement
+//   FX_VISCOUS  a step towards the flow that friction within the liquid leaves
+//   FX_EXTEND   the flow goes on outside of the liquid
+//   FX_SEA      near the sides it flows as the sea does
+//   FX_WALL     nothing flows into a collider; along it as its friction says
+//   FX_BACK     what FX_WALL made
+
+#if defined(FX_ACTIVE)
+layout(local_size_x = 256) in;
+#elif defined(FX_LIST)
+layout(local_size_x = 256) in;
+#else
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+#endif
+
+#include "Simulation/liquid.glsl"
+
+#define EACH_CELL                                                   \
+    ivec3 p;                                                        \
+    uint part_;                                                     \
+    if (!listedCell(gl_WorkGroupID, gl_LocalInvocationID, p, part_)) { \
+        return;                                                     \
+    }
+
+#ifdef FX_EMIT
+// a: eighths of an edge, half a step of gravity (3), the emitter, the lowest cell (3)
+bool isInSolid(vec3 at) { // `solid` may not reach here yet
+    vec3 velocity;
+    float friction;
+    return pass.range.w > 0 && nearestCollider(worldOf(at), velocity, friction) < 0.05 * pass.origin.w;
+}
+void main() {
+    ivec3 p = ivec3(pass.a[5], pass.a[6], pass.a[7]) + ivec3(gl_GlobalInvocationID);
+    if (!isInside(p)) {
+        return;
+    }
+    EmitterRecord e = emitters[int(pass.a[4])];
+    vec3 local;
+    float d = sourceDistance(e, vec3(p) + 0.5, local);
+    if (d > 1.0) {
+        return;
+    }
+    vec3 velocity = sourceSpeed(e, local) - vec3(pass.a[1], pass.a[2], pass.a[3]);
+    int at = cellAt(p);
+    float known = level[at];
+    int edge = int(pass.a[0]);
+    int taken = work[at + 7 * cells()];
+    int count = work[at + 6 * cells()];
+    vec3 spots[27];
+    float depths[27];
+    int fits = 0; // as many as the part of the cell within the source holds
+    for (int i = 0; i < edge * edge * edge; ++i) {
+        vec3 jitter = vec3(randomOf(uint(pass.number), uint(at), uint(i * 3)), randomOf(uint(pass.number), uint(at), uint(i * 3 + 1)),
+                           randomOf(uint(pass.number), uint(at), uint(i * 3 + 2)));
+        spots[i] = vec3(p) + (vec3(i % edge, i / edge % edge, i / (edge * edge)) + 0.5 + 0.5 * (jitter - 0.5)) / float(edge);
+        depths[i] = sourceDistance(e, spots[i], local);
+        if (depths[i] <= 0.0 && isInSolid(spots[i])) depths[i] = 1.0;
+        fits += depths[i] <= 0.0 ? 1 : 0;
+    }
+    if (int(e.shape.w) == 4 && count * 4 > fits * 3) { // what is only uneven evens out by itself
+        fits = 0;
+    }
+    for (int i = 0; i < edge * edge * edge && count < fits; ++i) {
+        vec3 spot = spots[i];
+        float there = depths[i];
+        if ((taken & (1 << i)) != 0 || there > 0.0) {
+            continue;
+        }
+        ++count;
+        bool deep = pass.band > 0.0 && min(there, known) < -pass.band;
+        if (!deep || known > 0.0) {
+            atomicAdd(head[Poured], 1u);
+        }
+        if (deep) {
+            continue;
+        }
+        addParticle(spot, velocity, mat3(0.0));
+    }
+    if (pass.band > 0.0 && d < 0.5) {
+        if (known > 0.0) {
+            for (int part = 0; part < 3; ++part) {
+                flow[at + part * cells()] = velocity[part];
+            }
+        }
+        level[at] = min(known, d);
+    }
+}
+#endif
+
+#if defined(FX_WEIGH) || defined(FX_SEED)
+// a: particles a cell
+float filledAt(int at) { return float(work[at + 7 * cells()]) / (WeightUnit * pass.a[0]); }
+#endif
+
+#ifdef FX_WEIGH
+shared float held[64];
+shared uint deep;
+void main() {
+    uint i = gl_LocalInvocationIndex;
+    held[i] = 0.0;
+    if (i == 0u) deep = 0u;
+    barrier();
+    ivec3 p;
+    uint part;
+    if (listedCell(gl_WorkGroupID, gl_LocalInvocationID, p, part) && isInside(p)) {
+        int at = cellAt(p);
+        float depth = -level[at];
+        held[i] = pass.a[0] * (depth > pass.band - 1.0 ? 1.0 : filledAt(at));
+        if (depth >= pass.band - 1.5) atomicAdd(deep, 1u);
+    }
+    barrier();
+    if (i == 0u) {
+        float sum = 0.0;
+        for (int k = 0; k < 64; ++k) sum += held[k];
+        atomicAdd(head[Held], uint(round(sum)));
+        atomicAdd(head[Deep], deep);
+    }
+}
+#endif
+
+#ifdef FX_SEED
+void main() {
+    EACH_CELL
+    int at = cellAt(p);
+    float depth = -level[at];
+    // Those above close gaps by themselves.
+    if (!isInside(p) || depth < pass.band - 2.0 || depth > pass.band || (pass.range.w > 0 && solidOf(vec3(p) + 0.5) < 0.5)) {
+        return;
+    }
+    float missing = (1.0 - filledAt(at)) * pass.a[0];
+    int count = int(floor(missing + randomOf(uint(pass.number), uint(at), 100u)));
+    for (int i = 0; i < count; ++i) {
+        vec3 spot = vec3(p) + vec3(randomOf(uint(pass.number), uint(at), uint(i * 3)), randomOf(uint(pass.number), uint(at), uint(i * 3 + 1)),
+                                   randomOf(uint(pass.number), uint(at), uint(i * 3 + 2)));
+        vec3 now;
+        vec3 then;
+        mat3 change;
+        gatherFlow(spot, now, then, change);
+        addParticle(spot, now, change);
+    }
+}
+#endif
+
+#ifdef FX_MARK
+void main() {
+    ivec3 p = ivec3(gl_GlobalInvocationID);
+    if (isInside(p) && level[cellAt(p)] < 1.5) {
+        blocks[marksAt() + blockAt(p / 8)] = 1u;
+    }
+}
+#endif
+
+#ifdef FX_ACTIVE
+shared uint sums[256];
+
+void main() {
+    int b = int(gl_GlobalInvocationID.x);
+    ivec3 across = blocksAcross();
+    uint i = gl_LocalInvocationID.x;
+    uint own = 0u;
+    if (b < blockTotal()) {
+        ivec3 at = ivec3(b % across.x, b / across.x % across.y, b / (across.x * across.y));
+        for (int k = 0; k < 27; ++k) {
+            ivec3 q = at + ivec3(k % 3, k / 3 % 3, k / 9) - 1;
+            if (all(greaterThanEqual(q, ivec3(0))) && all(lessThan(q, across))) {
+                own |= blocks[marksAt() + blockAt(q)];
+            }
+        }
+    }
+    sums[i] = own;
+    barrier();
+    for (uint span = 1u; span < 256u; span *= 2u) {
+        if ((i & span) != 0u) {
+            sums[i] += sums[(i & ~(span * 2u - 1u)) + span - 1u];
+        }
+        barrier();
+    }
+    if (b < blockTotal()) { // where it goes within its workgroup, and whether
+        blocks[countsAt() + b] = (sums[i] - own) << 1 | own;
+    }
+    if (i == 255u) {
+        blocks[sumsAt() + int(gl_WorkGroupID.x)] = sums[255];
+    }
+}
+#endif
+
+#ifdef FX_LIST
+// `number` 0: the sums of the workgroups of FX_ACTIVE added up, 1: the list.
+void main() {
+    int groups = (blockTotal() + 255) / 256;
+    if (pass.number == 0) {
+        if (gl_GlobalInvocationID.x == 0u) {
+            uint sum = 0u;
+            for (int g = 0; g < groups; ++g) {
+                uint own = blocks[sumsAt() + g];
+                blocks[sumsAt() + g] = sum;
+                sum += own;
+            }
+            head[BlockCount] = sum;
+            head[BlockArguments] = sum > 0u ? 512u : 0u;
+            head[BlockArguments + 1] = (sum + 63u) / 64u;
+            head[BlockArguments + 2] = 1u;
+        }
+        return;
+    }
+    int b = int(gl_GlobalInvocationID.x);
+    if (b >= blockTotal()) {
+        return;
+    }
+    uint own = blocks[countsAt() + b];
+    if ((own & 1u) != 0u) {
+        blocks[blocks[sumsAt() + b / 256] + (own >> 1)] = uint(b);
+    }
+}
+#endif
+
+#ifdef FX_CLEAR
+void main() {
+    EACH_CELL
+    int at = cellAt(p);
+    for (int i = 0; i < 8; ++i) {
+        work[at + i * cells()] = 0;
+    }
+    work[at + 6 * cells()] = int(Far * LevelUnit);
+}
+#endif
+
+#ifdef FX_SOLID
+void main() {
+    EACH_CELL
+    for (int i = 0; i < 8; ++i) { // the last cells have the corners behind them as well
+        ivec3 o = ivec3(i & 1, (i >> 1) & 1, i >> 2);
+        if (any(notEqual(o * ivec3(notEqual(p + 1, pass.size.xyz)), ivec3(0)))) {
+            continue;
+        }
+        vec3 velocity;
+        float friction;
+        solid[cornerAt(p + o)] = pass.range.w == 0 ? Far : nearestCollider(worldOf(vec3(p + o)), velocity, friction) / pass.origin.w;
+    }
+}
+#endif
+
+#ifdef FX_CARRY
+vec3 backFrom(vec3 at) {
+    float k = pass.dt / pass.origin.w;
+    vec3 middle = at - 0.5 * k * flowOf(at);
+    return at - k * flowOf(middle);
+}
+void main() {
+    EACH_CELL
+    int at = cellAt(p);
+    vec3 middle = vec3(p) + 0.5;
+    vector[at] = levelOf(backFrom(middle));
+    for (int part = 0; part < 3; ++part) {
+        before[at + part * cells()] = flowPart(part, backFrom(vec3(p) + faceShift(part)));
+    }
+}
+#endif
+
+#ifdef FX_COMBINE
+void main() {
+    EACH_CELL
+    int at = cellAt(p);
+    int n = cells();
+    if (!isInside(p)) { // behind a wall
+        level[at] = Far;
+        for (int part = 0; part < 3; ++part) {
+            flow[at + part * n] = before[at + part * n] = 0.0;
+            work[at + part * n] = Unknown;
+        }
+        return;
+    }
+    float carried = pass.band > 0.0 ? vector[at] : Far;
+    float d = min(float(work[at + 6 * n]) / LevelUnit, Far);
+    if (pass.band > 0.0) {
+        d = min(d, carried + 1.0); // the surface itself is that of the particles
+    }
+    // More than half full: a film too thin to reach the middle.
+    float full = float(work[at + 7 * n]) / (WeightUnit * pass.a[0]);
+    if (full > 0.5) {
+        d = min(d, -full);
+    }
+    vec3 middle = vec3(p) + 0.5;
+    if (pass.range.w > 0 && d < 1.0 && solidOf(middle) < 0.0) {
+        d = min(d, -1.0); // no surface along a wall
+    }
+    for (int part = 0; part < 3; ++part) {
+        if ((p[part] == 0 && !isClosed(part, false)) || (p[part] == pass.inner[part] - 1 && !isClosed(part, true))) {
+            d = max(d, 0.5); // an open side
+        }
+        int weight = work[at + (3 + part) * n];
+        float value = 0.0;
+        int reached = Unknown;
+        // Below the band there are no particles, at its edge only on one side of a face.
+        bool deep = pass.band > 0.0 && carried < -(pass.band - 1.0);
+        if (weight > 0 && !(deep && float(weight) < 0.5 * WeightUnit)) {
+            value = float(work[at + part * n]) / float(weight) * (WeightUnit / MomentumUnit) * pass.origin.w / pass.dt;
+            reached = 0;
+        } else if (pass.band > 0.0 && carried < 1.0) {
+            value = before[at + part * n];
+            reached = 0;
+        }
+        if (p[part] == 0 && isClosed(part, false)) {
+            value = 0.0;
+        }
+        flow[at + part * n] = value;
+        before[at + part * n] = value;
+        work[at + part * n] = reached;
+    }
+    level[at] = d;
+}
+#endif
+
+#ifdef FX_DEEPEN
+// `number`: from `level` into `vector`, or back. a: added at the end
+// Particles were taken for larger than they are, so no gaps between them count as air;
+// once it is known what lies deep, the surface goes back to where it is.
+float depthAt(ivec3 p) {
+    int at = cellAt(clamp(p, ivec3(0), pass.inner.xyz - 1));
+    return -(pass.number == 0 ? level[at] : vector[at]);
+}
+void main() {
+    EACH_CELL
+    if (!isInside(p)) {
+        return; // air, behind a wall
+    }
+    float own = depthAt(p);
+    vec3 least = vec3(min(depthAt(p - ivec3(1, 0, 0)), depthAt(p + ivec3(1, 0, 0))), min(depthAt(p - ivec3(0, 1, 0)), depthAt(p + ivec3(0, 1, 0))),
+                      min(depthAt(p - ivec3(0, 0, 1)), depthAt(p + ivec3(0, 0, 1))));
+    if (own > 0.0 && min(least.x, min(least.y, least.z)) > 0.0) {
+        // As far from the surface as the neighbours nearer to it say (Eikonal).
+        if (least.x > least.y) least.xy = least.yx;
+        if (least.y > least.z) least.yz = least.zy;
+        if (least.x > least.y) least.xy = least.yx;
+        float d = least.x + 1.0;
+        if (d > least.y) {
+            d = 0.5 * (least.x + least.y + sqrt(max(2.0 - (least.x - least.y) * (least.x - least.y), 0.0)));
+            if (d > least.z) {
+                float sum = least.x + least.y + least.z;
+                d = (sum + sqrt(max(sum * sum - 3.0 * (dot(least, least) - 1.0), 0.0))) / 3.0;
+            }
+        }
+        own = d;
+    }
+    int at = cellAt(p);
+    if (pass.number == 0) {
+        vector[at] = -own;
+    } else {
+        level[at] = -own + pass.a[0];
+    }
+}
+#endif
+
+#if defined(FX_CURL) || defined(FX_FORCE)
+vec3 middleFlow(ivec3 p) {
+    return 0.5 * vec3(flowFace(0, p) + flowFace(0, p + ivec3(1, 0, 0)), flowFace(1, p) + flowFace(1, p + ivec3(0, 1, 0)), flowFace(2, p) + flowFace(2, p + ivec3(0, 0, 1)));
+}
+#endif
+
+#ifdef FX_CURL
+void main() {
+    EACH_CELL
+    vec3 curl = vec3(0.0);
+    bool wet = isLiquid(p);
+    for (int i = 0; i < 6 && wet; ++i) {
+        wet = isLiquid(p + axisOf(i / 2) * ((i & 1) * 2 - 1));
+    }
+    if (wet) {
+        vec3 dx = middleFlow(p + ivec3(1, 0, 0)) - middleFlow(p - ivec3(1, 0, 0));
+        vec3 dy = middleFlow(p + ivec3(0, 1, 0)) - middleFlow(p - ivec3(0, 1, 0));
+        vec3 dz = middleFlow(p + ivec3(0, 0, 1)) - middleFlow(p - ivec3(0, 0, 1));
+        curl = vec3(dy.z - dz.y, dz.x - dx.z, dx.y - dy.x) / (2.0 * pass.origin.w);
+    }
+    int at = cellAt(p);
+    vector[at] = curl.x;
+    vector[at + cells()] = curl.y;
+    vector[at + 2 * cells()] = curl.z;
+}
+#endif
+
+#ifdef FX_FORCE
+// a: gravity (3), vorticity confinement
+vec3 curlAt(ivec3 p) {
+    int at = cellAt(clamp(p, ivec3(0), pass.inner.xyz - 1));
+    return vec3(vector[at], vector[at + cells()], vector[at + 2 * cells()]);
+}
+vec3 confinementAt(ivec3 p) {
+    vec3 n = vec3(length(curlAt(p + ivec3(1, 0, 0))) - length(curlAt(p - ivec3(1, 0, 0))), length(curlAt(p + ivec3(0, 1, 0))) - length(curlAt(p - ivec3(0, 1, 0))),
+                  length(curlAt(p + ivec3(0, 0, 1))) - length(curlAt(p - ivec3(0, 0, 1))));
+    return dot(n, n) > 1e-12 ? cross(normalize(n), curlAt(p)) * pass.origin.w : vec3(0.0);
+}
+void main() {
+    EACH_CELL
+    int at = cellAt(p);
+    float own = level[at];
+    vec3 confined = pass.a[3] > 0.0 && own < 1.0 ? confinementAt(p) : vec3(0.0);
+    for (int part = 0; part < 3; ++part) {
+        ivec3 q = p - axisOf(part);
+        if (work[at + part * cells()] != 0 || min(own, levelAt(q)) > 2.0 || (p[part] == 0 && isClosed(part, false))) {
+            continue;
+        }
+        float v = before[at + part * cells()];
+        vec3 push = vec3(pass.a[0], pass.a[1], pass.a[2]);
+        float response = 0.0;
+        vec3 along = vec3(0.0);
+        if (pass.range.y > 0) {
+            vec3 place = vec3(p) + faceShift(part);
+            vec3 whole; // the flow at the face, from the faces round it
+            for (int other = 0; other < 3; ++other) {
+                ivec3 u = axisOf(other);
+                whole[other] = other == part ? v : 0.25 * (beforeFace(other, p) + beforeFace(other, p + u) + beforeFace(other, q) + beforeFace(other, q + u));
+            }
+            for (int i = 0; i < pass.range.y; ++i) {
+                addForce(forces[pass.range.x + i], FieldPlace(worldOf(place), whole, vec4(1.0, 0.0, 0.0, 0.0), pass.time), 1.0, push, response, along);
+            }
+        }
+        if (pass.a[3] > 0.0) {
+            float gain = pass.a[3] / (1.0 + pass.a[3] * pass.dt / 0.25); // any strength is stable
+            push[part] += gain * 0.5 * (confined[part] + confinementAt(q)[part]);
+        }
+        float rest = push[part] + along[part];
+        flow[at + part * cells()] = response * pass.dt > 1e-4 ? rest / response + (v - rest / response) * exp(-response * pass.dt) : v + rest * pass.dt;
+    }
+}
+#endif
+
+#ifdef FX_VISCOUS
+// a: viscosity x step / voxel^2, the factor of this round (Chebyshev). The rounds lie
+// in turn in `vector` and `coefficient`; the first one starts from the flow, the last
+// one goes back into it.
+bool isWet(int part, ivec3 p) { return isLiquid(p) || isLiquid(p - axisOf(part)); }
+float lastRound(int at) { return (pass.number & 1) == 0 ? vector[at] : coefficient[at]; }
+void main() {
+    EACH_CELL
+    int at = cellAt(p);
+    for (int part = 0; part < 3; ++part) {
+        int own = at + part * cells();
+        if (pass.number < 0) {
+            if (pass.number == -1) {
+                vector[own] = coefficient[own] = flow[own];
+            } else if (isWet(part, p) && openness(part, p) > 0.0) {
+                flow[own] = pass.a[2] > 0.5 ? coefficient[own] : vector[own];
+            }
+            continue;
+        }
+        if (!isWet(part, p) || openness(part, p) == 0.0) {
+            continue;
+        }
+        float sum = flow[own];
+        float whole = 1.0;
+        for (int i = 0; i < 6; ++i) {
+            ivec3 q = p + axisOf(i / 2) * ((i & 1) * 2 - 1);
+            if (q[i / 2] < 0 || q[i / 2] >= pass.inner[i / 2]) {
+                if (isClosed(i / 2, (i & 1) != 0)) { // it sticks to a side
+                    whole += pass.a[0];
+                }
+                continue;
+            }
+            if (openness(part, q) == 0.0) {
+                whole += pass.a[0];
+                sum += pass.a[0] * (pass.range.w > 0 && q[part] > 0 ? solidSpeed(vec3(q) + faceShift(part))[part] : 0.0);
+            } else if (isWet(part, q)) {
+                whole += pass.a[0];
+                sum += pass.a[0] * lastRound(cellAt(q) + part * cells());
+            }
+        }
+        float wanted = sum / whole;
+        if ((pass.number & 1) == 0) {
+            coefficient[own] = mix(coefficient[own], wanted, pass.a[1]);
+        } else {
+            vector[own] = mix(vector[own], wanted, pass.a[1]);
+        }
+    }
+}
+#endif
+
+#ifdef FX_EXTEND
+void main() {
+    EACH_CELL
+    int at = cellAt(p);
+    for (int part = 0; part < 3; ++part) {
+        int own = at + part * cells();
+        if (work[own] <= pass.number) {
+            continue;
+        }
+        float sum = 0.0;
+        float count = 0.0;
+        for (int i = 0; i < 6; ++i) {
+            ivec3 q = p + axisOf(i / 2) * ((i & 1) * 2 - 1);
+            if (isInside(q) && work[cellAt(q) + part * cells()] < pass.number) {
+                sum += flow[cellAt(q) + part * cells()];
+                count += 1.0;
+            }
+        }
+        if (count > 0.0) {
+            flow[own] = sum / count;
+            work[own] = pass.number;
+        }
+    }
+}
+#endif
+
+#ifdef FX_SEA
+void main() {
+    EACH_CELL
+    int at = cellAt(p);
+    if (!isInside(p) || level[at] > 3.0 || seaShare(vec3(p)) <= 0.0) {
+        return;
+    }
+    SeaPlace here = seaOver(worldOf(vec3(p) + 0.5).xz, pass.origin.w);
+    for (int part = 0; part < 3; ++part) {
+        vec3 place = vec3(p) + faceShift(part);
+        int own = at + part * cells();
+        float share = seaShare(place);
+        if (share >= 1.0) here = part == 1 ? here : seaOver(worldOf(place).xz, pass.origin.w);
+        flow[own] = mix(flow[own], seaSpeed(here, worldOf(place).y)[part], share);
+    }
+}
+#endif
+
+#ifdef FX_WALL
+void main() {
+    EACH_CELL
+    int at = cellAt(p);
+    for (int part = 0; part < 3; ++part) {
+        vec3 place = vec3(p) + faceShift(part);
+        float value = flow[at + part * cells()];
+        if (solidOf(place) < 0.0) {
+            vec3 speed;
+            float friction;
+            nearestCollider(worldOf(place), speed, friction);
+            ivec3 q = p - axisOf(part);
+            vec3 whole;
+            for (int other = 0; other < 3; ++other) {
+                ivec3 u = axisOf(other);
+                whole[other] = other == part ? value : 0.25 * (flowFace(other, p) + flowFace(other, p + u) + flowFace(other, q) + flowFace(other, q + u));
+            }
+            vec3 n = solidNormal(place);
+            vec3 rest = whole - speed;
+            float into = dot(rest, n);
+            vec3 along = rest - into * n;
+            value = (speed + max(into, 0.0) * n + along * (1.0 - min(friction, 1.0)))[part];
+        }
+        vector[at + part * cells()] = value;
+    }
+}
+#endif
+
+#ifdef FX_BACK
+void main() {
+    EACH_CELL
+    int at = cellAt(p);
+    for (int part = 0; part < 3; ++part) {
+        flow[at + part * cells()] = vector[at + part * cells()];
+    }
+}
+#endif

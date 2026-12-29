@@ -1,0 +1,3 @@
+# Line 3 refers to a vertex that does not exist.
+v 0 0 0
+f 1 2 3

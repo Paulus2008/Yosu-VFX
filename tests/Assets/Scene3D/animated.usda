@@ -1,0 +1,46 @@
+#usda 1.0
+(
+    defaultPrim = "Root"
+    endTimeCode = 10
+    metersPerUnit = 1
+    startTimeCode = 0
+    upAxis = "Y"
+)
+
+# Time samples: a quad that moves 10 m along X in 10 time codes, a quad whose
+# points grow from 1 m to 3 m, a camera that zooms from 20 to 40 mm.
+# scene3d_pbr_tests: testUsdTime().
+def Xform "Root"
+{
+    def Mesh "Mover"
+    {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-0.5, -0.5, 0), (0.5, -0.5, 0), (0.5, 0.5, 0), (-0.5, 0.5, 0)]
+        double3 xformOp:translate.timeSamples = {
+            0: (0, 0, 0),
+            10: (10, 0, 0),
+        }
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Mesh "Grower"
+    {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points.timeSamples = {
+            0: [(-0.5, -0.5, 0), (0.5, -0.5, 0), (0.5, 0.5, 0), (-0.5, 0.5, 0)],
+            10: [(-1.5, -1.5, 0), (1.5, -1.5, 0), (1.5, 1.5, 0), (-1.5, 1.5, 0)],
+        }
+    }
+
+    def Camera "Cam"
+    {
+        float focalLength.timeSamples = {
+            0: 20,
+            10: 40,
+        }
+        double3 xformOp:translate = (0, 0, 5)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+}

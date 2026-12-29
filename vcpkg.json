@@ -1,0 +1,58 @@
+{
+  "name": "yosu-vfx",
+  "version-string": "1.1.0",
+  "builtin-baseline": "028f1dc68eceaa3659b0c0a0b3602cb3570c4b80",
+  "dependencies": [
+    "alembic",
+    {
+      "name": "ncnn",
+      "features": [
+        "vulkan"
+      ]
+    },
+    {
+      "name": "ffmpeg",
+      "default-features": false,
+      "features": [
+        "avcodec",
+        "avformat",
+        "swscale",
+        "swresample",
+        {
+          "name": "nvcodec",
+          "platform": "!osx"
+        },
+        {
+          "name": "qsv",
+          "platform": "!osx"
+        },
+        {
+          "name": "amf",
+          "platform": "!osx"
+        },
+        "svt-av1",
+        "openh264",
+        "dav1d",
+        "opus"
+      ]
+    },
+    "cdt",
+    "clipper2",
+    "glslang",
+    "joltphysics",
+    "libmysofa",
+    "openexr",
+    "openvdb",
+    {
+      "name": "shaderc",
+      "platform": "windows"
+    },
+    "tbb",
+    "usd",
+    "zstd",
+    {
+      "name": "opencolorio",
+      "default-features": false
+    }
+  ]
+}

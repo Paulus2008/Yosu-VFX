@@ -1,0 +1,163 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Which particles of a stretch of places are drawn (Scene3D/splats.glsl), in the order
+// of their places, so the same frame gives the same list:
+//   FX_MARK       how many each workgroup keeps
+//   FX_SUM        where those of each begin
+//   FX_WRITE      the splats
+//   FX_ARGUMENTS  the indirect draws, once all stretches are done
+// Dropped are the dead and what lies outside of every view. Only if there are more than
+// fit into the list at all a share is drawn, each larger by as much.
+
+layout(local_size_x = 256) in;
+
+#include "Scene3D/splats.glsl"
+
+layout(std430, set = 0, binding = 0) readonly buffer Words { uint words[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Looks { ParticleLook looks[]; };
+layout(std430, set = 0, binding = 2) readonly buffer Simulations { SimulationRecord simulations[]; };
+layout(std430, set = 0, binding = 3) buffer Splats { Splat splats[]; };
+layout(std430, set = 0, binding = 4) buffer Counters { uint counters[]; }; // ParticleSplats::Counter
+layout(std430, set = 0, binding = 5) buffer Groups { uint groups[]; };
+layout(std430, set = 0, binding = 6) readonly buffer Views { mat4 views[]; }; // cameras, then lights
+#include "Simulation/chunks.glsl"
+
+layout(push_constant) uniform Pass {
+    uint base;    // of the system (chunks.glsl)
+    uint span;
+    uint first;   // place
+    int count;    // from there
+    int look;
+    int discs;    // 0: spheres
+    int views;    // 0: seen from everywhere
+    uint capacity;
+    float keep;   // share of all that there is room for
+    float spare;  // seconds they may go on before they are drawn
+} pass;
+
+#if defined(FX_MARK) || defined(FX_WRITE)
+shared uint sums[256];
+
+bool splatOf(uint place, out Splat s) {
+    vec4 position = positionAt(pass.base, pass.span, place);
+    vec4 velocity = velocityAt(pass.base, pass.span, place);
+    if (position.w >= velocity.w) {
+        return false;
+    }
+    uint sizeSeed = words[wordOf(pass.base, pass.span, place, StreamSizeSeed)];
+    float share = clamp(position.w / velocity.w, 0.0, 1.0);
+    float t = share * float(LookSamples - 1);
+    int at = min(int(t), LookSamples - 2);
+    float opacity = mix(looks[pass.look].color[at].a, looks[pass.look].color[at + 1].a, t - float(at));
+    float size = mix(looks[pass.look].form[at].x, looks[pass.look].form[at + 1].x, t - float(at));
+    vec4 shape = looks[pass.look].shape;
+    ivec4 kind = looks[pass.look].kind;
+    mat4 model = simulations[kind.z].model;
+    float larger = sizeOf(sizeSeed);
+    float radius = 0.5 * size * larger * (1.0 + shape.x * (2.0 * randomOfSplat(sizeSeed) - 1.0)) * scaleOf(model);
+    if (radius <= 0.0 || (pass.discs != 0 && opacity <= 0.0)) {
+        return false;
+    }
+    vec3 centre = (model * vec4(position.xyz, 1.0)).xyz;
+    vec3 way = mat3(model) * velocity.xyz;
+    float streak = pass.discs != 0 ? 0.5 * length(way) * shape.y : 0.0;
+    float reach = radius * 1.5 + streak + length(way) * pass.spare;
+    bool seen = pass.views == 0;
+    for (int v = 0; v < pass.views; ++v) {
+        vec4 x = vec4(views[v][0][0], views[v][1][0], views[v][2][0], views[v][3][0]);
+        vec4 y = vec4(views[v][0][1], views[v][1][1], views[v][2][1], views[v][3][1]);
+        vec4 w = vec4(views[v][0][3], views[v][1][3], views[v][2][3], views[v][3][3]);
+        vec4 p = vec4(centre, 1.0);
+        bool inside = dot(w, p) > -reach * length(w.xyz);
+        inside = inside && dot(w + x, p) > -reach * length(w.xyz + x.xyz) && dot(w - x, p) > -reach * length(w.xyz - x.xyz);
+        inside = inside && dot(w + y, p) > -reach * length(w.xyz + y.xyz) && dot(w - y, p) > -reach * length(w.xyz - y.xyz);
+        seen = seen || inside;
+    }
+    if (!seen) {
+        return false;
+    }
+    if (pass.keep < 1.0) {
+        if (float(hashOf(place ^ hashOf(uint(kind.w))) >> 8u) / 16777216.0 >= pass.keep) {
+            return false;
+        }
+        larger /= sqrt(pass.keep);
+    }
+    s.position = vec4(position.xyz, share);
+    s.velocity = velocity;
+    s.look = uint(pass.look);
+    s.sizeSeed = (sizeSeed & 0xFFFF0000u) | (packHalf2x16(vec2(larger, 0.0)) & 0xFFFFu);
+    s.color = words[wordOf(pass.base, pass.span, place, StreamColor)];
+    s.place = place;
+    return true;
+}
+
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    uint index = gl_GlobalInvocationID.x;
+    Splat s;
+    bool kept = index < uint(pass.count) && splatOf(pass.first + index, s);
+    sums[i] = kept ? 1u : 0u;
+    barrier();
+    for (uint span = 1u; span < 256u; span *= 2u) {
+        if ((i & span) != 0u) {
+            sums[i] += sums[(i & ~(span * 2u - 1u)) + span - 1u];
+        }
+        barrier();
+    }
+#ifdef FX_MARK
+    if (i == 255u) {
+        groups[gl_WorkGroupID.x] = sums[255];
+    }
+#else
+    uint number = groups[gl_WorkGroupID.x] + sums[i] - 1u;
+    if (kept && number < counters[pass.discs]) {
+        splats[pass.discs != 0 ? pass.capacity - 1u - number : number] = s;
+    }
+#endif
+}
+
+#elif defined(FX_SUM)
+shared uint sums[256];
+
+void main() {
+    uint all = uint(pass.count + 255) / 256u;
+    uint each = (all + 255u) / 256u;
+    uint i = gl_LocalInvocationID.x;
+    uint own = 0u;
+    for (uint g = i * each; g < min((i + 1u) * each, all); ++g) {
+        own += groups[g];
+    }
+    sums[i] = own;
+    barrier();
+    for (uint span = 1u; span < 256u; span *= 2u) {
+        if ((i & span) != 0u) {
+            sums[i] += sums[(i & ~(span * 2u - 1u)) + span - 1u];
+        }
+        barrier();
+    }
+    uint before = counters[pass.discs] + sums[i] - own;
+    for (uint g = i * each; g < min((i + 1u) * each, all); ++g) {
+        uint here = groups[g];
+        groups[g] = before;
+        before += here;
+    }
+    barrier();
+    memoryBarrierBuffer();
+    if (i == 255u) {
+        counters[pass.discs] = min(counters[pass.discs] + sums[255], pass.capacity - counters[1 - pass.discs]);
+    }
+}
+
+#else
+
+void main() {
+    if (gl_LocalInvocationID.x == 0u) {
+        uint discs = counters[1];
+        uint numbers[] = uint[](6u, counters[0], 0u, 0u, 6u, discs, 0u, 0u, 6u, 0u, 0u, 0u, (discs + 255u) / 256u, 1u, 1u, 0u, 0u, 1u, 1u, 0u); // draws, dispatches
+        for (int n = 0; n < 20; ++n) {
+            counters[4 + n] = numbers[n];
+        }
+    }
+}
+#endif

@@ -1,0 +1,182 @@
+#version 450
+
+// Decoded frame -> RGBA working image, the first pass of every frame (viewer
+// upload worker and export renderer).
+//
+// Input is one buffer: decoder memory in place (zero-copy) or a packed copy.
+//   format 0  YUV, 8-bit samples   (NV12, 4:2:0 / 4:2:2 / 4:4:4 planar)
+//   format 1  YUV, 16-bit samples  (P010, ProRes, DNxHR, 10..16 bit planar)
+//   format 2  packed straight RGBA (stills), 8 / 16 bit or float
+// Chroma is read at its native resolution: 4:4:4 is never reduced.
+//
+// previewScale 1, 2 or 4 (viewer resolution Full / Half / Quarter): every
+// output pixel is the mean of a previewScale^2 block, so all later passes
+// work on 1/4 or 1/16 of the pixels. The export always uses 1.
+//
+// Storage format of the intermediate image; the build compiles one variant
+// per timeline working precision (rgba8, rgba16f, rgba32f).
+#ifndef FX_IMAGE_FORMAT
+#define FX_IMAGE_FORMAT rgba8
+#endif
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(set = 0, binding = 0, std430) readonly buffer SourceFrame {
+    uint words[];
+} sourceFrame;
+
+layout(set = 0, binding = 1, FX_IMAGE_FORMAT) uniform writeonly image2D rgbaFrame;
+
+// VideoConvertSetup.cpp fills this in the same order.
+layout(push_constant) uniform FrameParameters {
+    int width;        // stored picture, before rotation and scaling
+    int height;
+    int yStride;
+    int uStride;
+    int vStride;
+    int aStride;
+    int yOffset;      // byte offsets of the planes in the buffer
+    int uOffset;
+    int vOffset;
+    int aOffset;      // -1 = opaque
+    int format;
+    int colorSpace;   // 0 BT.601, 1 BT.709, 2 BT.2020 NCL
+    int fullRange;
+    int outputWidth;
+    int outputHeight;
+    int rotation;     // clockwise: 0, 90, 180, 270
+    int bottomToTop;
+    int sampleBits;
+    int sampleShift;  // right shift of each 16-bit sample (P010: 6)
+    int chromaShiftX; // log2 chroma subsampling
+    int chromaShiftY;
+    int chromaStep;   // bytes between adjacent chroma samples
+    int previewScale;
+} parameters;
+
+// One YUV sample; 16-bit samples are 2-byte aligned.
+float readSample(int offset) {
+    uint word = sourceFrame.words[offset >> 2];
+    if (parameters.format == 0) {
+        return float((word >> ((offset & 3) * 8)) & 255u);
+    }
+    uint raw = (word >> ((offset & 2) * 8)) & 0xffffu;
+    return float((raw >> uint(parameters.sampleShift)) & ((1u << uint(parameters.sampleBits)) - 1u));
+}
+
+vec4 readPacked(int x, int y) {
+    // Rows are 4-byte aligned.
+    int word = (parameters.yOffset + y * parameters.yStride) / 4;
+    if (parameters.sampleBits == 32) {
+        int base = word + x * 4;
+        return uintBitsToFloat(uvec4(sourceFrame.words[base], sourceFrame.words[base + 1],
+                                     sourceFrame.words[base + 2], sourceFrame.words[base + 3]));
+    }
+    if (parameters.sampleBits == 16) {
+        int base = word + x * 2;
+        return vec4(unpackUnorm2x16(sourceFrame.words[base]),
+                    unpackUnorm2x16(sourceFrame.words[base + 1]));
+    }
+    return unpackUnorm4x8(sourceFrame.words[word + x]);
+}
+
+// Mean of the block [origin, end) weighted by alpha: transparent pixels do
+// not darken the edge.
+vec4 packedBlock(ivec2 origin, ivec2 end) {
+    if (parameters.previewScale == 1) {
+        return readPacked(origin.x, origin.y);
+    }
+    vec3 color = vec3(0.0);
+    float alpha = 0.0;
+    for (int y = origin.y; y < end.y; ++y) {
+        for (int x = origin.x; x < end.x; ++x) {
+            vec4 pixel = readPacked(x, y);
+            color += pixel.rgb * pixel.a;
+            alpha += pixel.a;
+        }
+    }
+    ivec2 size = end - origin;
+    return vec4(alpha > 0.0 ? color / alpha : vec3(0.0), alpha / float(size.x * size.y));
+}
+
+vec4 yuvBlock(ivec2 origin, ivec2 end) {
+    int bytesPerSample = parameters.format == 0 ? 1 : 2;
+    float luma = 0.0;
+    float alpha = 0.0;
+    for (int y = origin.y; y < end.y; ++y) {
+        for (int x = origin.x; x < end.x; ++x) {
+            luma += readSample(parameters.yOffset + y * parameters.yStride + x * bytesPerSample);
+            if (parameters.aOffset >= 0) {
+                alpha += readSample(parameters.aOffset + y * parameters.aStride + x * bytesPerSample);
+            }
+        }
+    }
+    ivec2 size = end - origin;
+    luma /= float(size.x * size.y);
+    alpha /= float(size.x * size.y);
+
+    ivec2 shift = ivec2(parameters.chromaShiftX, parameters.chromaShiftY);
+    ivec2 chromaOrigin = origin >> shift;
+    ivec2 chromaEnd = ((end - 1) >> shift) + 1;
+    vec2 chroma = vec2(0.0);
+    for (int y = chromaOrigin.y; y < chromaEnd.y; ++y) {
+        for (int x = chromaOrigin.x; x < chromaEnd.x; ++x) {
+            chroma += vec2(
+                readSample(parameters.uOffset + y * parameters.uStride + x * parameters.chromaStep),
+                readSample(parameters.vOffset + y * parameters.vStride + x * parameters.chromaStep));
+        }
+    }
+    ivec2 chromaSize = chromaEnd - chromaOrigin;
+    chroma /= float(chromaSize.x * chromaSize.y);
+
+    // Integer code values; narrow ranges scale with the bit depth (black 16,
+    // white 235, chroma 16..240 at 8 bit). Full-range chroma is centred on
+    // the code 2^(bits-1).
+    float maximum = float((1 << parameters.sampleBits) - 1);
+    float scale = float(1 << (parameters.sampleBits - 8));
+    float yValue = parameters.fullRange != 0 ? luma / maximum
+                                             : (luma - 16.0 * scale) / (219.0 * scale);
+    vec2 uv = (chroma - 128.0 * scale) / (parameters.fullRange != 0 ? maximum : 224.0 * scale);
+
+    // The same coefficients as CpuVideoFrameRenderer.
+    vec4 factors = vec4(1.5748, -0.187324, -0.468124, 1.8556);
+    if (parameters.colorSpace == 0) {
+        factors = vec4(1.4020, -0.344136, -0.714136, 1.7720);
+    } else if (parameters.colorSpace == 2) {
+        factors = vec4(1.4746, -0.164553, -0.571353, 1.8814);
+    }
+    // No clamp: super-whites and out-of-gamut values survive in float
+    // working precisions (an rgba8 target saturates on store).
+    return vec4(yValue + factors.x * uv.y,
+                yValue + factors.y * uv.x + factors.z * uv.y,
+                yValue + factors.w * uv.x,
+                parameters.aOffset >= 0 ? alpha / maximum : 1.0);
+}
+
+void main() {
+    ivec2 target = ivec2(gl_GlobalInvocationID.xy);
+    if (target.x >= parameters.outputWidth || target.y >= parameters.outputHeight) {
+        return;
+    }
+    // Block of the stored picture behind this pixel: undo the rotation on
+    // the grid of blocks.
+    bool turned = parameters.rotation == 90 || parameters.rotation == 270;
+    ivec2 grid = turned ? ivec2(parameters.outputHeight, parameters.outputWidth)
+                        : ivec2(parameters.outputWidth, parameters.outputHeight);
+    ivec2 block = target;
+    if (parameters.rotation == 90) {
+        block = ivec2(target.y, grid.y - 1 - target.x);
+    } else if (parameters.rotation == 180) {
+        block = grid - 1 - target;
+    } else if (parameters.rotation == 270) {
+        block = ivec2(grid.x - 1 - target.y, target.x);
+    }
+    if (parameters.bottomToTop != 0) {
+        block.y = grid.y - 1 - block.y;
+    }
+    ivec2 size = ivec2(parameters.width, parameters.height);
+    ivec2 origin = min(block * parameters.previewScale, size - 1);
+    ivec2 end = min(origin + parameters.previewScale, size);
+    imageStore(rgbaFrame, target,
+               parameters.format == 2 ? packedBlock(origin, end) : yuvBlock(origin, end));
+}

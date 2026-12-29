@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="72" viewBox="0 0 900 72">
+  <defs>
+    <linearGradient id="night" x1="0" y1="0" x2="0.6" y2="1">
+      <stop offset="0" stop-color="#1b2540"/>
+      <stop offset="0.55" stop-color="#121728"/>
+      <stop offset="1" stop-color="#0b0d15"/>
+    </linearGradient>
+    <linearGradient id="mark" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#65e5ff"/>
+      <stop offset="0.52" stop-color="#6f9dff"/>
+      <stop offset="1" stop-color="#a36dff"/>
+    </linearGradient>
+    <linearGradient id="streak" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#4f8dff" stop-opacity="0"/>
+      <stop offset="0.5" stop-color="#d7f0ff" stop-opacity="0.95"/>
+      <stop offset="1" stop-color="#4f8dff" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.95"/>
+      <stop offset="0.12" stop-color="#a9dcff" stop-opacity="0.6"/>
+      <stop offset="0.45" stop-color="#5b7dff" stop-opacity="0.18"/>
+      <stop offset="1" stop-color="#5b4dff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="ghost">
+      <stop offset="0" stop-color="#6f9dff" stop-opacity="0.05"/>
+      <stop offset="0.85" stop-color="#7fb6ff" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#b98dff" stop-opacity="0.34"/>
+    </radialGradient>
+  </defs>
+  <rect width="900" height="72" fill="url(#night)"/>
+  <circle cx="690" cy="30" r="90" fill="url(#glow)"/>
+  <rect x="240" y="28.8" width="900" height="2.4" fill="url(#streak)"/>
+  <rect x="390" y="26" width="600" height="8" fill="url(#streak)" opacity="0.22"/>
+  <polygon points="413.7,40.0 408.3,47.4 399.2,48.9 391.8,43.5 390.3,34.4 395.7,27.0 404.8,25.5 412.2,30.9" fill="url(#ghost)"/>
+  <polygon points="341.3,44.9 330.5,59.8 312.4,62.6 297.5,51.8 294.7,33.7 305.5,18.8 323.6,16.0 338.5,26.8" fill="url(#ghost)"/>
+  <polygon points="260.6,44.6 253.8,53.9 242.5,55.7 233.2,48.9 231.4,37.6 238.2,28.3 249.5,26.5 258.8,33.3" fill="url(#ghost)"/>
+</svg>

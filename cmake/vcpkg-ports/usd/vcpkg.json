@@ -1,0 +1,14 @@
+{
+  "name": "usd",
+  "version": "26.11.1",
+  "description": "Universal Scene Description: the core libraries as one DLL (no Python, imaging, tools)",
+  "homepage": "https://openusd.org",
+  "license": null,
+  "dependencies": [
+    "tbb",
+    {
+      "name": "vcpkg-cmake",
+      "host": true
+    }
+  ]
+}

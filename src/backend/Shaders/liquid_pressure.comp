@@ -1,0 +1,492 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// The pressure that keeps a liquid from being squeezed (Simulation/liquid.glsl):
+// conjugate gradients, preconditioned by a V-cycle over grids of half the size each.
+// Its unit is that of a velocity: step / (density x voxel) of a real one. At the surface
+// it is that of the surface tension, where the level is 0 (ghost fluid).
+//
+// Every grid of `vector` and `coefficient` lies behind the finer one: z of all, r of
+// all; of the finest also the pressure, the direction d and A d. A cell has 4
+// coefficients: the diagonal and what joins it to its lower neighbours; 0 = no unknown.
+//
+//   FX_CURVE     curvature of the surface
+//   FX_BUILD     coefficients and what flows out of every cell; or how crowded it is
+//   FX_COARSEN   coefficients of the next grid: aggregates of 2^3 cells, half as stiff
+//   FX_START     numbers and workgroups of a new solution
+//   FX_RELAX     Gauss-Seidel on every other cell, the first two rounds at once
+//   FX_SOLVE     as many rounds of it as a grid of 8^3 cells at most needs
+//   FX_RESTRICT  what is left to do, for the next grid
+//   FX_APPLY     A d
+//   FX_SUM       parts of a dot product added up
+//   FX_SCALAR    what follows from it
+//   FX_ADVANCE   pressure and rest one step on
+//   FX_TURN      the next direction
+//   FX_PROJECT   the flow without what squeezes it; or the ways out of the crowd
+
+#if defined(FX_SUM)
+layout(local_size_x = 256) in;
+#elif defined(FX_START) || defined(FX_SCALAR)
+layout(local_size_x = 1) in;
+#elif defined(FX_RELAX) // each has two cells, of which one has its turn
+layout(local_size_x = 2, local_size_y = 4, local_size_z = 4) in;
+#else
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+#endif
+
+#include "Simulation/liquid.glsl"
+
+const int Grids = 8; // the coarsest one has 8 cells an edge at most
+const int SumArguments = GridArguments + 4 * Grids;
+const int SolveArguments = SumArguments + 4;
+
+ivec3 sizeOfGrid(int grid) {
+    ivec3 s = pass.size.xyz;
+    for (int i = 0; i < grid; ++i) s = (s + 1) / 2;
+    return s;
+}
+int offsetOfGrid(int grid) {
+    ivec3 s = pass.size.xyz;
+    int sum = 0;
+    for (int i = 0; i < grid; ++i) {
+        sum += cellsOf(s);
+        s = (s + 1) / 2;
+    }
+    return sum;
+}
+int restAt() { return offsetOfGrid(Grids); }
+int pressureAt() { return 2 * offsetOfGrid(Grids); }
+int directionAt() { return pressureAt() + cells(); }
+int productAt() { return pressureAt() + 2 * cells(); }
+
+int cellIn(ivec3 size, ivec3 p) { return p.x + size.x * (p.y + size.y * p.z); }
+bool within(ivec3 size, ivec3 p) { return all(greaterThanEqual(p, ivec3(0))) && all(lessThan(p, size)); }
+
+#if !defined(FX_SUM) && !defined(FX_START) && !defined(FX_SCALAR)
+// Cell `local` of 4^3 of grid `number`; the finest one goes by the list of blocks.
+bool cellOf(ivec3 size, uvec3 local, out ivec3 p) {
+    uint part;
+    if (pass.number == 0) return listedCell(gl_WorkGroupID, local, p, part);
+    p = ivec3(gl_WorkGroupID * 4u + local);
+    return within(size, p);
+}
+bool ownCell(ivec3 size, out ivec3 p) { return cellOf(size, gl_LocalInvocationID, p); }
+#endif
+
+// What the neighbours take part with: the sum of joint x value. That of a neighbour is
+// what is there; what the first round makes of it; or that and the answer of the next grid.
+const int Kept = 0;
+const int First = 1;
+const int Corrected = 2;
+float valueAt(int values, int at, ivec3 q, ivec3 size, int kind) {
+    if (kind == First) return vector[restAt() + at] / coefficient[at * 4];
+    float own = vector[values + at];
+    return kind == Corrected ? own + vector[offsetOfGrid(pass.number + 1) + cellIn((size + 1) / 2, q / 2)] : own;
+}
+float joined(int base, int values, ivec3 size, ivec3 p, int kind) {
+    int at = base + cellIn(size, p);
+    ivec3 stride = ivec3(1, size.x, size.x * size.y);
+    float sum = 0.0;
+    for (int part = 0; part < 3; ++part) {
+        float w = coefficient[at * 4 + 1 + part];
+        if (w > 0.0) sum += w * valueAt(values, at - stride[part], p - axisOf(part), size, kind);
+        if (p[part] + 1 < size[part]) {
+            w = coefficient[(at + stride[part]) * 4 + 1 + part];
+            if (w > 0.0) sum += w * valueAt(values, at + stride[part], p + axisOf(part), size, kind);
+        }
+    }
+    return sum;
+}
+
+#ifdef FX_CURVE
+// a: 0 smooth how full the cells are, 1 and 3 once more, 2 the curvature of that, 1 /
+// cells, into `work`; particles a cell
+float valueAt(ivec3 p) {
+    int at = cellAt(clamp(p, ivec3(0), pass.inner.xyz - 1));
+    int stage = int(pass.a[0]);
+    if (stage == 0) return level[at] < -1.5 ? 0.0 : 1.0 - min(float(work[at + 7 * cells()]) / (WeightUnit * pass.a[1]), 1.0);
+    return vector[(stage == 1 ? pressureAt() : productAt()) + at];
+}
+vec3 slopeAt(ivec3 p) {
+    vec3 g = vec3(valueAt(p + ivec3(1, 0, 0)) - valueAt(p - ivec3(1, 0, 0)), valueAt(p + ivec3(0, 1, 0)) - valueAt(p - ivec3(0, 1, 0)),
+                  valueAt(p + ivec3(0, 0, 1)) - valueAt(p - ivec3(0, 0, 1)));
+    return g / max(length(g), 1e-6);
+}
+void main() {
+    ivec3 p;
+    if (!ownCell(pass.size.xyz, p)) return;
+    int at = cellAt(p);
+    int stage = int(pass.a[0]);
+    if (stage != 2) {
+        float sum = 0.0;
+        for (int k = 0; k < 27; ++k) {
+            ivec3 o = ivec3(k % 3, k / 3 % 3, k / 9) - 1;
+            sum += valueAt(p + o) * float((2 - abs(o.x)) * (2 - abs(o.y)) * (2 - abs(o.z)));
+        }
+        vector[(stage == 1 ? productAt() : pressureAt()) + at] = sum / 64.0;
+        return;
+    }
+    float curvature = 0.0;
+    if (abs(level[at]) < 2.0) {
+        curvature = 0.5 * (slopeAt(p + ivec3(1, 0, 0)).x - slopeAt(p - ivec3(1, 0, 0)).x + slopeAt(p + ivec3(0, 1, 0)).y - slopeAt(p - ivec3(0, 1, 0)).y +
+                           slopeAt(p + ivec3(0, 0, 1)).z - slopeAt(p - ivec3(0, 0, 1)).z);
+    }
+    work[at + 6 * cells()] = floatBitsToInt(clamp(curvature, -1.0, 1.0));
+}
+#endif
+
+#if defined(FX_BUILD) || defined(FX_PROJECT)
+// a: particles a cell; pressure of the surface at curvature 1; 1: not the flow is wanted
+// but ways, in cells, that take particles to where there are too few of them
+float surfacePressure(ivec3 p, ivec3 q) {
+    if (pass.a[1] <= 0.0 || pass.a[2] > 0.5) return 0.0;
+    float a = intBitsToFloat(work[cellAt(p) + 6 * cells()]);
+    float b = isInside(q) ? intBitsToFloat(work[cellAt(q) + 6 * cells()]) : a;
+    return pass.a[1] * mix(a, b, clamp(1.0 - shareWet(level[cellAt(p)], levelAt(q)), 0.0, 1.0));
+}
+#endif
+
+#ifdef FX_BUILD
+void main() {
+    ivec3 p;
+    if (!ownCell(pass.size.xyz, p)) return;
+    int at = cellAt(p);
+    vector[pressureAt() + at] = 0.0;
+    vector[restAt() + at] = 0.0;
+    vector[directionAt() + at] = 0.0;
+    float own = level[at];
+    if (pass.a[1] > 0.0 && pass.a[2] < 0.5) {
+        // Drops too small for a cell of their own are held as well: where there is no
+        // pressure on either side, by a force towards where there is more.
+        for (int part = 0; part < 3; ++part) {
+            ivec3 q = p - axisOf(part);
+            int other = isInside(q) ? cellAt(q) : at;
+            if (own < 0.0 || level[other] < 0.0 || other == at) continue;
+            float bent = 0.5 * (intBitsToFloat(work[at + 6 * cells()]) + intBitsToFloat(work[other + 6 * cells()]));
+            flow[at + part * cells()] += pass.a[1] * max(bent, 0.0) * (vector[productAt() + other] - vector[productAt() + at]);
+        }
+    }
+    if (own >= 0.0) return;
+    float diagonal = 0.0;
+    float outflow = 0.0;
+    float known = 0.0;
+    bool enclosed = true;
+    bool spreads = pass.a[2] > 0.5;
+    for (int i = 0; i < 6; ++i) {
+        int part = i / 2;
+        bool upper = (i & 1) != 0;
+        ivec3 q = p + axisOf(part) * (upper ? 1 : -1);
+        ivec3 face = upper ? q : p;
+        float open = openness(part, face);
+        float speed = open > 0.0 && !spreads ? open * flowFace(part, face) : 0.0;
+        if (open < 1.0 && isInside(q)) {
+            speed += spreads ? 0.0 : (1.0 - open) * solidSpeed(vec3(face) + faceShift(part))[part];
+            enclosed = false;
+        } else if (open == 0.0 && !spreads) {
+            speed = sideSpeed(part, face);
+        }
+        outflow += upper ? speed : -speed;
+        if (open == 0.0) continue;
+        if (isLiquid(q)) {
+            diagonal += open;
+            if (!upper) coefficient[at * 4 + 1 + part] = open;
+        } else {
+            float joint = open / shareWet(own, isInside(q) ? level[cellAt(q)] : 0.5);
+            diagonal += joint;
+            known += joint * surfacePressure(p, q);
+            enclosed = false;
+        }
+    }
+    if (diagonal == 0.0) return;
+    if (spreads && pass.band > 0.0 && own <= 1.5 - pass.band) {
+        outflow = headFloat(Shrinking);
+    } else if (spreads) {
+        float room = 1.0; // the share of its surroundings outside of solids
+        if (pass.range.w > 0) {
+            float d = clamp(solidOf(vec3(p) + 0.5), -1.0, 1.0);
+            room = max(0.5 + d - 0.5 * d * abs(d), 0.2);
+        }
+        float crowding = float(work[at + 7 * cells()]) / (WeightUnit * pass.a[0] * room) - 1.0;
+        outflow = -clamp(crowding, enclosed ? -0.5 : 0.0, 2.0);
+    }
+    coefficient[at * 4] = diagonal * 1.00001; // a full closed box has a solution too
+    vector[restAt() + at] = known - outflow;
+}
+#endif
+
+#ifdef FX_COARSEN
+// `number`: the grid to make.
+void main() {
+    ivec3 size = sizeOfGrid(pass.number);
+    ivec3 c = ivec3(gl_GlobalInvocationID);
+    if (!within(size, c)) return;
+    ivec3 finer = sizeOfGrid(pass.number - 1);
+    int from = offsetOfGrid(pass.number - 1);
+    vec4 sum = vec4(0.0);
+    for (int k = 0; k < 8; ++k) {
+        ivec3 o = ivec3(k & 1, (k >> 1) & 1, k >> 2);
+        ivec3 p = c * 2 + o;
+        if (!within(finer, p)) continue;
+        int at = (from + cellIn(finer, p)) * 4;
+        sum.x += coefficient[at];
+        for (int part = 0; part < 3; ++part) {
+            float w = coefficient[at + 1 + part];
+            if (o[part] == 0) sum[1 + part] += w;
+            else sum.x -= 2.0 * w;
+        }
+    }
+    int at = (offsetOfGrid(pass.number) + cellIn(size, c)) * 4;
+    for (int i = 0; i < 4; ++i) coefficient[at + i] = 0.5 * sum[i];
+}
+#endif
+
+#ifdef FX_START
+// `number`: grids in use.
+void main() {
+    head[Stopped] = head[BlockCount] == 0u ? 1u : 0u;
+    head[Rounds] = 0u;
+    for (int i = 0; i < 3; ++i) head[GridArguments + i] = head[BlockArguments + i];
+    for (int g = 1; g < Grids; ++g) {
+        uvec3 groups = uvec3(sizeOfGrid(g) + 3) / 4u;
+        for (int i = 0; i < 3; ++i) head[GridArguments + 4 * g + i] = g < pass.number && head[Stopped] == 0u ? groups[i] : 0u;
+    }
+    head[SumArguments] = (head[BlockCount] * 8u + 255u) / 256u;
+    head[SumArguments + 1] = head[SumArguments + 2] = 1u;
+    for (int i = 0; i < 3; ++i) head[SolveArguments + i] = 1u - head[Stopped];
+}
+#endif
+
+#if defined(FX_RELAX) || defined(FX_APPLY)
+shared float parts[gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z];
+void addUp(float own) {
+    uint i = gl_LocalInvocationIndex;
+    parts[i] = own;
+    barrier();
+    if (i == 0u) {
+        float sum = 0.0;
+        for (int k = 0; k < parts.length(); ++k) sum += parts[k];
+        blocks[partsAt() + int(gl_WorkGroupID.y * 512u + gl_WorkGroupID.x)] = floatBitsToUint(sum);
+    }
+}
+#endif
+
+#ifdef FX_RELAX
+// a: colour, of the neighbours (First: both colours, there is no answer yet), whether r . z is wanted
+void main() {
+    ivec3 size = sizeOfGrid(pass.number);
+    int base = offsetOfGrid(pass.number);
+    int kind = int(pass.a[1]);
+    uvec3 local = uvec3(gl_LocalInvocationID.x * 2u, gl_LocalInvocationID.yz);
+    uint turn = (local.y + local.z + uint(pass.a[0])) & 1u; // blocks and their parts begin at even places
+    ivec3 p;
+    float product = 0.0;
+    if (cellOf(size, local + uvec3(turn, 0u, 0u), p)) {
+        int at = base + cellIn(size, p);
+        float diagonal = coefficient[at * 4];
+        float value = 0.0;
+        if (diagonal > 0.0) {
+            float rest = vector[restAt() + at];
+            value = (rest + joined(base, 0, size, p, kind)) / diagonal;
+            product = rest * value;
+        }
+        vector[at] = value;
+    }
+    bool sums = pass.number == 0 && pass.a[2] > 0.5;
+    if ((sums || kind == First) && cellOf(size, local + uvec3(1u - turn, 0u, 0u), p)) {
+        int at = base + cellIn(size, p);
+        float diagonal = coefficient[at * 4];
+        if (kind == First) {
+            vector[at] = diagonal > 0.0 ? vector[restAt() + at] / diagonal : 0.0;
+        } else if (diagonal > 0.0) {
+            product += vector[restAt() + at] * vector[at];
+        }
+    }
+    if (sums) addUp(product);
+}
+#endif
+
+#ifdef FX_SOLVE
+// `number`: the coarsest grid. In the memory of one workgroup, eight cells each.
+const int Rounds_ = 17; // of half the cells: the first and the last are of the same colour
+shared float value[512];
+shared float rest[512];
+shared vec4 joints[512]; // 1 / diagonal, to the lower neighbours
+
+float across(ivec3 size, ivec3 p, int i, int axis, int stride) {
+    float sum = p[axis] > 0 ? joints[i][1 + axis] * value[i - stride] : 0.0;
+    return p[axis] + 1 < size[axis] ? sum + joints[i + stride][1 + axis] * value[i + stride] : sum;
+}
+void main() {
+    ivec3 size = sizeOfGrid(pass.number);
+    int base = offsetOfGrid(pass.number);
+    ivec3 first = ivec3(gl_LocalInvocationID) * 2;
+    for (int k = 0; k < 8; ++k) {
+        ivec3 p = first + ivec3(k & 1, (k >> 1) & 1, k >> 2);
+        int i = cellIn(ivec3(8), p);
+        value[i] = 0.0;
+        joints[i] = vec4(0.0);
+        rest[i] = 0.0;
+        if (within(size, p)) {
+            int at = base + cellIn(size, p);
+            vec4 c = vec4(coefficient[at * 4], coefficient[at * 4 + 1], coefficient[at * 4 + 2], coefficient[at * 4 + 3]);
+            joints[i] = vec4(c.x > 0.0 ? 1.0 / c.x : 0.0, c.yzw);
+            rest[i] = vector[restAt() + at];
+        }
+    }
+    barrier();
+    for (int round = 0; round < Rounds_; ++round) {
+        for (int k = 0; k < 4; ++k) {
+            ivec3 p = first + ivec3((k ^ (k >> 1) ^ round) & 1, k & 1, k >> 1);
+            int i = cellIn(ivec3(8), p);
+            if (joints[i].x > 0.0) value[i] = (rest[i] + across(size, p, i, 0, 1) + across(size, p, i, 1, 8) + across(size, p, i, 2, 64)) * joints[i].x;
+        }
+        barrier();
+    }
+    for (int k = 0; k < 8; ++k) {
+        ivec3 p = first + ivec3(k & 1, (k >> 1) & 1, k >> 2);
+        if (within(size, p)) vector[base + cellIn(size, p)] = value[cellIn(ivec3(8), p)];
+    }
+}
+#endif
+
+#ifdef FX_RESTRICT
+// `number`: the grid it is for.
+void main() {
+    ivec3 size = sizeOfGrid(pass.number);
+    ivec3 c = ivec3(gl_GlobalInvocationID);
+    if (pass.number == 1) { // by the list of blocks, 4^3 cells each: of eight parts one does it
+        uint part;
+        if (!listedCell(gl_WorkGroupID, gl_LocalInvocationID, c, part) || (part & 7u) != 0u) return;
+        c = (c & ~7) / 2 + ivec3(gl_LocalInvocationID);
+    }
+    if (!within(size, c)) return;
+    ivec3 finer = sizeOfGrid(pass.number - 1);
+    int from = offsetOfGrid(pass.number - 1);
+    float sum = 0.0;
+    for (int k = 0; k < 4; ++k) { // nothing is left where the second round has been; elsewhere what it changed
+        ivec3 p = c * 2 + ivec3((k ^ (k >> 1)) & 1, k & 1, k >> 1);
+        if (!within(finer, p)) continue;
+        int at = from + cellIn(finer, p);
+        if (coefficient[at * 4] > 0.0) sum += joined(from, 0, finer, p, Kept);
+    }
+    vector[restAt() + offsetOfGrid(pass.number) + cellIn(size, c)] = sum;
+}
+#endif
+
+#ifdef FX_APPLY
+void main() {
+    ivec3 p;
+    float product = 0.0;
+    if (ownCell(pass.size.xyz, p)) {
+        int at = cellAt(p);
+        float diagonal = coefficient[at * 4];
+        if (diagonal > 0.0) {
+            float d = vector[directionAt() + at];
+            float q = diagonal * d - joined(0, directionAt(), pass.size.xyz, p, Kept);
+            vector[productAt() + at] = q;
+            product = d * q;
+        }
+    }
+    addUp(product);
+}
+#endif
+
+#ifdef FX_SUM
+shared float parts[256];
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    uint part = gl_WorkGroupID.x * 256u + i;
+    parts[i] = part < head[BlockCount] * 8u ? uintBitsToFloat(blocks[partsAt() + int(part)]) : 0.0;
+    barrier();
+    for (uint span = 128u; span > 0u; span /= 2u) {
+        if (i < span) parts[i] += parts[i + span];
+        barrier();
+    }
+    if (i == 0u) blocks[partsAt() + 8 * blockTotal() + int(gl_WorkGroupID.x)] = floatBitsToUint(parts[0]);
+}
+#endif
+
+#ifdef FX_SCALAR
+// `number`: 0 the first r . z, 1 d . A d, 2 the next r . z. a: least r . z, as a share of the first
+void stop() {
+    head[Stopped] = 1u;
+    for (int i = 0; i < 4 * (Grids + 2); ++i) head[GridArguments + i] = 0u;
+}
+void main() {
+    if (head[Stopped] != 0u) return;
+    float sum = 0.0;
+    uint groups = (head[BlockCount] * 8u + 255u) / 256u;
+    for (uint g = 0u; g < groups; ++g) sum += uintBitsToFloat(blocks[partsAt() + 8 * blockTotal() + int(g)]);
+    if (pass.number == 1) {
+        if (!(sum > 0.0) || isinf(sum)) {
+            putHead(Alpha, 0.0);
+            stop();
+        } else {
+            putHead(Alpha, headFloat(RZ) / sum);
+        }
+        return;
+    }
+    putHead(Beta, pass.number == 0 ? 0.0 : sum / headFloat(RZ));
+    putHead(RZ, sum);
+    if (pass.number == 0) putHead(RZ0, sum);
+    else head[Rounds] += 1u;
+    if (!(sum > max(headFloat(RZ0) * pass.a[0], 1e-20)) || isinf(sum)) stop();
+}
+#endif
+
+#ifdef FX_ADVANCE
+void main() {
+    ivec3 p;
+    if (!ownCell(pass.size.xyz, p)) return;
+    int at = cellAt(p);
+    if (coefficient[at * 4] <= 0.0) return;
+    float alpha = headFloat(Alpha);
+    vector[pressureAt() + at] += alpha * vector[directionAt() + at];
+    vector[restAt() + at] -= alpha * vector[productAt() + at];
+}
+#endif
+
+#ifdef FX_TURN
+void main() {
+    ivec3 p;
+    if (!ownCell(pass.size.xyz, p)) return;
+    int at = cellAt(p);
+    if (coefficient[at * 4] > 0.0) vector[directionAt() + at] = vector[at] + headFloat(Beta) * vector[directionAt() + at];
+}
+#endif
+
+#ifdef FX_PROJECT
+void main() {
+    ivec3 p;
+    if (!ownCell(pass.size.xyz, p)) return;
+    int at = cellAt(p);
+    for (int part = 0; part < 3; ++part) {
+        int own = at + part * cells();
+        ivec3 q = p - axisOf(part);
+        if (pass.a[2] > 0.5) coefficient[own] = 0.0;
+        if (openness(part, p) == 0.0) {
+            if (pass.a[2] > 0.5) continue;
+            work[own] = Unknown;
+            flow[own] = 0.0;
+            continue;
+        }
+        bool here = level[at] < 0.0;
+        bool there = isLiquid(q);
+        if (!here && !there) continue;
+        float slope;
+        if (here && there) {
+            slope = vector[pressureAt() + at] - vector[pressureAt() + cellAt(q)];
+        } else if (here) {
+            slope = (vector[pressureAt() + at] - surfacePressure(p, q)) / shareWet(level[at], isInside(q) ? level[cellAt(q)] : 0.5);
+        } else {
+            slope = (surfacePressure(q, p) - vector[pressureAt() + cellAt(q)]) / shareWet(level[cellAt(q)], level[at]);
+        }
+        if (pass.a[2] > 0.5) {
+            coefficient[own] = -slope;
+            continue;
+        }
+        flow[own] -= slope;
+        work[own] = 0;
+    }
+}
+#endif

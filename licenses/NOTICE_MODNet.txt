@@ -1,0 +1,10 @@
+MODNet: Trimap-Free Portrait Matting in Real Time
+Copyright the MODNet authors (Zhanghan Ke et al.), https://github.com/ZHKKKe/MODNet
+Licensed under the Apache License, Version 2.0 (LICENSE_MODNet.txt).
+
+THESE FILES WERE MODIFIED. modnet.param and modnet.bin are not the original files
+of the authors but a changed form of the published weights:
+- taken from the ONNX export https://huggingface.co/Xenova/modnet (Apache 2.0),
+- converted to ncnn with pnnx, weights stored as 16 bit floats,
+- the layer "Expand_115" removed; the multiplication after it broadcasts.
+Input: RGB in -1..1, sides multiples of 32. Output: alpha 0..1.

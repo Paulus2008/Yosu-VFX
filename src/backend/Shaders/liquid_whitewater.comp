@@ -1,0 +1,256 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Spray, foam and bubbles of a liquid (RenderCore/Liquid/Whitewater.h; after Ihmsen et
+// al. 2012, Unified Spray, Foam and Bubbles): born where it is torn apart, breaks or traps
+// air. What one is, its place says at any time: above the surface spray, on it foam, below
+// it a bubble. Particles of an ordinary system: particles.comp moves them on.
+//
+//   FX_COUNT  how many each particle of the liquid gives off, summed within its workgroup
+//   FX_SUM    the sums of the workgroups; the counter of the system goes on
+//   FX_PLACE  those, each to the place of its number
+//   FX_DRIVE  what the liquid and the air do to those that are there
+//
+// The liquid keeps no order: what is random comes from the place of a particle, so the
+// same steps give the same crowd.
+
+layout(local_size_x = 256) in;
+
+#include "Simulation/liquid.glsl"
+
+layout(std430, set = 0, binding = 18) buffer White { uint white[]; };
+// All born in the step, the number of the first; sums of the workgroups; those within them.
+layout(std430, set = 0, binding = 19) buffer Offsets { uint offsets[]; };
+layout(std430, set = 0, binding = 20) buffer Born { uint born[]; }; // so far, by system
+#define words white
+#include "Simulation/chunks.glsl"
+#undef words
+
+// pass.range: first word, places in an array, capacity, emitter. pass.a: gravity,
+// surface tension, density, the chunk of the system that is there (-1: all of it).
+uint base() { return uint(pass.range.x); }
+uint span() { return uint(pass.range.y); }
+uint capacity() { return uint(pass.range.z); }
+int chunk() { return int(pass.a[5]); }
+int workgroups() { return int((head[ParticleCount] + 255u) / 256u); }
+
+// WhitewaterValues, in the order of the node.
+float valueOf(int i) {
+    EmitterRecord e = emitters[pass.range.w];
+    return i < 4 ? e.shape[i] : i < 8 ? e.direction[i - 4] : i < 12 ? e.spread[i - 8] : e.life[i - 12];
+}
+const int Amount = 0, Spray = 1, Foam = 2, Bubbles = 3, Weber = 4, Curvature = 5, TrappedAir = 6, Slowest = 7, Fastest = 8, Life = 10, LifeVariation = 11, Drag = 12,
+          Buoyancy = 13, Seed = 14;
+
+uint seedOf(vec3 at) {
+    uvec3 bits = floatBitsToUint(at);
+    return scramble(bits.x ^ scramble(bits.y ^ scramble(bits.z ^ scramble(uint(pass.number) * 7919u + uint(valueOf(Seed))))));
+}
+// The level is only known next to the liquid; past that it counts as this far away, so that
+// `Far` does not reach into what lies between two cells.
+const float Known = 2.5;
+float nearAt(ivec3 p) { return min(levelAt(p), Known); }
+float depthOf(vec3 at) {
+    float value;
+    TRILINEAR(value, nearAt, at - 0.5)
+    return value;
+}
+vec3 slopeOf(vec3 at) {
+    const float H = 0.75;
+    return vec3(depthOf(at + vec3(H, 0, 0)) - depthOf(at - vec3(H, 0, 0)), depthOf(at + vec3(0, H, 0)) - depthOf(at - vec3(0, H, 0)),
+                depthOf(at + vec3(0, 0, H)) - depthOf(at - vec3(0, 0, H))) / (2.0 * H);
+}
+vec3 unitOf(vec3 v) { return v / max(length(v), 1e-6); }
+
+struct Source {
+    vec3 at;       // cells
+    vec3 velocity;
+    vec3 out_;     // normal of the surface
+    vec3 shares;   // spray, foam, bubbles
+    float apart;   // m / s, how differently it moves within a cell
+    uint seed;
+    int children;
+};
+Source sourceAt(uint i) {
+    Source s;
+    s.at = placeOf(i);
+    s.children = 0;
+    s.shares = vec3(0.0);
+    if (s.at.x <= Gone * 0.5) {
+        return s;
+    }
+    float deep = depthOf(s.at);
+    s.velocity = speedOf(i);
+    float fast = length(s.velocity);
+    float wild = smoothstep(valueOf(Slowest), max(valueOf(Fastest), valueOf(Slowest) + 1e-3), fast);
+    if (deep < -2.5 || wild <= 0.0) {
+        return s;
+    }
+    mat3 change = affineOf(i);
+    s.apart = sqrt(dot(change[0], change[0]) + dot(change[1], change[1]) + dot(change[2], change[2]));
+    s.out_ = unitOf(slopeOf(s.at));
+    float h = pass.origin.w;
+    // Who is torn apart: inertia against surface tension.
+    float weber = pass.a[4] * s.apart * s.apart * h / (pass.a[3] > 0.0 ? pass.a[3] : 0.0728);
+    float torn = clamp(weber / max(valueOf(Weber), 1e-3) - 1.0, 0.0, 1.0);
+    // Crests: bent outwards and on their way there.
+    float bent = 0.0;
+    for (int axis = 0; axis < 3; ++axis) {
+        vec3 off = 1.5 * vec3(axisOf(axis));
+        bent += (unitOf(slopeOf(s.at + off))[axis] - unitOf(slopeOf(s.at - off))[axis]) / 3.0;
+    }
+    float crest = dot(s.velocity, s.out_) > 0.6 * fast ? clamp(bent / h / valueOf(Curvature), 0.0, 1.0) : 0.0;
+    float air = clamp(s.apart / valueOf(TrappedAir), 0.0, 1.0);
+    air *= air;
+    s.shares = vec3(valueOf(Spray) * max(crest, torn * air), valueOf(Foam) * max(crest, air) * 0.5, valueOf(Bubbles) * air) * wild;
+    s.seed = seedOf(s.at);
+    float wanted = valueOf(Amount) * pass.dt * min(s.shares.x + s.shares.y + s.shares.z, 1.0);
+    s.children = min(int(floor(wanted + randomOf(s.seed, 0u, 0u))), 256);
+    return s;
+}
+
+#if defined(FX_COUNT)
+shared uint sums[256];
+
+void main() {
+    uint group = gl_WorkGroupID.y * 256u + gl_WorkGroupID.x;
+    uint i = gl_LocalInvocationID.x;
+    uint index;
+    bool there = listedParticle(gl_WorkGroupID, i, index);
+    uint own = there ? uint(sourceAt(index).children) : 0u;
+    sums[i] = own;
+    barrier();
+    for (uint reach = 1u; reach < 256u; reach *= 2u) {
+        if ((i & reach) != 0u) {
+            sums[i] += sums[(i & ~(reach * 2u - 1u)) + reach - 1u];
+        }
+        barrier();
+    }
+    if (there) {
+        offsets[2 + workgroups() + int(index)] = sums[i] - own;
+    }
+    if (i == 255u && group < uint(workgroups())) {
+        offsets[2u + group] = sums[255];
+    }
+}
+
+#elif defined(FX_SUM)
+shared uint sums[256];
+
+void main() {
+    uint groups = uint(workgroups());
+    uint each = (groups + 255u) / 256u;
+    uint i = gl_LocalInvocationID.x;
+    uint own = 0u;
+    for (uint g = i * each; g < min((i + 1u) * each, groups); ++g) {
+        own += offsets[2u + g];
+    }
+    sums[i] = own;
+    barrier();
+    for (uint reach = 1u; reach < 256u; reach *= 2u) {
+        if ((i & reach) != 0u) {
+            sums[i] += sums[(i & ~(reach * 2u - 1u)) + reach - 1u];
+        }
+        barrier();
+    }
+    uint before_ = sums[i] - own;
+    for (uint g = i * each; g < min((i + 1u) * each, groups); ++g) {
+        uint here = offsets[2u + g];
+        offsets[2u + g] = before_;
+        before_ += here;
+    }
+    if (i == 255u) {
+        offsets[0] = sums[255];
+        offsets[1] = born[pass.range.w];
+        born[pass.range.w] += sums[255];
+    }
+}
+
+#elif defined(FX_PLACE)
+
+void main() {
+    uint i;
+    if (!listedParticle(gl_WorkGroupID, gl_LocalInvocationID.x, i)) {
+        return;
+    }
+    Source s = sourceAt(i);
+    if (s.children == 0) {
+        return;
+    }
+    uint first = offsets[2u + i / 256u] + offsets[2 + workgroups() + int(i)];
+    // More than there is room for: only the last ones stay.
+    int skipped = max(int(offsets[0]) - int(capacity()) - int(first), 0);
+    float all = s.shares.x + s.shares.y + s.shares.z;
+    float deep = depthOf(s.at);
+    for (int child = skipped; child < s.children; ++child) {
+        uint number = uint(child) + 1u;
+        uint place = (offsets[1] + first + uint(child)) % capacity();
+        if (chunk() >= 0 && int(place >> ChunkShift) != chunk()) {
+            continue;
+        }
+        float pick = randomOf(s.seed, number, 1u) * all;
+        vec3 round_ = vec3(randomOf(s.seed, number, 2u), randomOf(s.seed, number, 3u), randomOf(s.seed, number, 4u)) - 0.5;
+        float far = randomOf(s.seed, number, 5u);
+        bool sprays = pick < s.shares.x;
+        bool floats = !sprays && pick < s.shares.x + s.shares.y;
+        float level_ = sprays ? 0.7 : floats ? 0.0 : -1.0 - 2.0 * far; // where it belongs, cells from the surface
+        vec3 at = s.at + round_ + s.out_ * (deep > 1.0 ? 0.0 : level_ - deep); // of a loose drop: where that is
+        at = clamp(at, vec3(0.05), vec3(pass.inner.xyz) - 0.05);
+        vec3 velocity = s.velocity + s.apart * (round_ + (sprays ? s.out_ * far : vec3(0.0)));
+        float life = max(valueOf(Life) * (1.0 + valueOf(LifeVariation) * (2.0 * randomOf(s.seed, number, 6u) - 1.0)), 1e-3);
+        uint w = wordOf(base(), span(), place, 0u);
+        vec3 world = worldOf(at);
+        float numbers[8] = float[8](world.x, world.y, world.z, velocity.x, velocity.y, velocity.z, -pass.dt * max(randomOf(s.seed, number, 7u), 1e-6), life);
+        for (uint stream = 0u; stream < 8u; ++stream) {
+            white[w + stream * span()] = floatBitsToUint(numbers[stream]);
+        }
+        white[w + StreamSizeSeed * span()] = 0x3C00u | (scramble(s.seed ^ number) & 0xFFFF0000u);
+        white[w + StreamColor * span()] = 0xFFFFFFFFu;
+    }
+}
+
+#else
+
+void main() {
+    uint place = gl_WorkGroupID.y * 256u * gl_NumWorkGroups.x + gl_GlobalInvocationID.x + uint(max(chunk(), 0)) * ChunkPlaces;
+    if (place >= capacity()) {
+        return;
+    }
+    vec4 position = positionAt(base(), span(), place);
+    vec4 velocity = velocityAt(base(), span(), place);
+    if (position.w >= velocity.w) {
+        return;
+    }
+    vec3 at = (position.xyz - pass.origin.xyz) / pass.origin.w;
+    vec3 gravity = vec3(pass.a[0], pass.a[1], pass.a[2]);
+    float dt = pass.dt + min(position.w, 0.0);
+    bool within = all(greaterThanEqual(at, vec3(0.0))) && all(lessThan(at, vec3(pass.inner.xyz)));
+    float deep = within ? depthOf(at) : Far;
+    vec3 v = velocity.xyz;
+    if (deep > 0.6) { // spray
+        v = v * exp(-valueOf(Drag) * dt) + gravity * dt;
+    } else {
+        vec3 flow_ = flowOf(at);
+        float weight = length(gravity);
+        if (deep >= -1.0) { // foam: with the flow, and back onto the surface
+            vec3 back = -unitOf(slopeOf(at)) * deep * pass.origin.w * min(0.5 / max(dt, 1e-4), 12.0);
+            v = mix(v, flow_ + back, 1.0 - exp(-24.0 * dt));
+        } else { // as fast as bubbles of some millimetres rise
+            vec3 up = weight > 0.0 ? -gravity / weight : vec3(0.0);
+            v = mix(v, flow_ + up * 0.25 * valueOf(Buoyancy) * sqrt(weight / 9.81), 1.0 - exp(-12.0 * dt));
+        }
+    }
+    // Closed sides.
+    vec3 next = at + v * dt / pass.origin.w;
+    for (int part = 0; part < 3; ++part) {
+        if ((next[part] < 0.0 && isClosed(part, false) && v[part] < 0.0 && at[part] > -1.0) ||
+            (next[part] > float(pass.inner[part]) && isClosed(part, true) && v[part] > 0.0 && at[part] < float(pass.inner[part]) + 1.0)) {
+            v[part] *= -0.2;
+        }
+    }
+    uint w = wordOf(base(), span(), place, 3u);
+    white[w] = floatBitsToUint(v.x);
+    white[w + span()] = floatBitsToUint(v.y);
+    white[w + 2u * span()] = floatBitsToUint(v.z);
+}
+#endif

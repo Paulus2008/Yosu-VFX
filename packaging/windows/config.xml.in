@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Installer>
+    <Name>Yosu VFX</Name>
+    <Version>@PROJECT_VERSION@</Version>
+    <Title>Yosu VFX @PROJECT_VERSION@</Title>
+    <Publisher>Yosu VFX</Publisher>
+    <InstallerApplicationIcon>YosuVFX</InstallerApplicationIcon>
+    <InstallerWindowIcon>YosuVFX.png</InstallerWindowIcon>
+    <WizardStyle>Modern</WizardStyle>
+    <WizardDefaultWidth>900</WizardDefaultWidth>
+    <WizardDefaultHeight>600</WizardDefaultHeight>
+    <WizardShowPageList>false</WizardShowPageList>
+    <StyleSheet>style.qss</StyleSheet>
+    <TitleColor>#eef5ff</TitleColor>
+    <Watermark>installer-side.png</Watermark>
+    <Banner>installer-top.png</Banner>
+    <TargetDir>@ApplicationsDirX64@/Yosu VFX</TargetDir>
+    <MaintenanceToolName>Uninstall Yosu VFX</MaintenanceToolName>
+    <AllowSpaceInPath>true</AllowSpaceInPath>
+    <AllowNonAsciiCharacters>true</AllowNonAsciiCharacters>
+    <ControlScript>control.qs</ControlScript>
+    <Translations>
+        <Translation>de.qm</Translation>
+    </Translations>
+</Installer>

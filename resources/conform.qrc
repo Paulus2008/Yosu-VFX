@@ -1,0 +1,7 @@
+<RCC>
+  <!-- The class and type tables of an AAF file (backend/Conform/AafFormat);
+       made by tools/aaf_dictionary/make_aaf_dictionary.py. -->
+  <qresource prefix="/conform">
+    <file alias="aaf-dictionary.aaf">conform/aaf-dictionary.aaf</file>
+  </qresource>
+</RCC>

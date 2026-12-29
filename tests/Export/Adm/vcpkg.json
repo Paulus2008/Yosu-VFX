@@ -1,0 +1,15 @@
+{
+  "name": "yosu-vfx-adm-check",
+  "version-string": "0.1.0",
+  "builtin-baseline": "028f1dc68eceaa3659b0c0a0b3602cb3570c4b80",
+  "dependencies": [
+    "boost-format",
+    "boost-functional",
+    "boost-integer",
+    "boost-iterator",
+    "boost-optional",
+    "boost-range",
+    "boost-rational",
+    "boost-variant"
+  ]
+}

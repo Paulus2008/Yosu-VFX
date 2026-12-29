@@ -1,0 +1,13 @@
+# A 100 x 100 cm quad in the XY plane of a Z-up, centimetre tool, facing +Z
+# (up). Negative (relative) indices, one quad face (fan-triangulated).
+o Floor
+v 0 0 0
+v 100 0 0
+v 100 100 0
+v 0 100 0
+vt 0 0
+vt 1 0
+vt 1 1
+vt 0 1
+vn 0 0 1
+f -4/-4/-1 -3/-3/-1 -2/-2/-1 -1/-1/-1

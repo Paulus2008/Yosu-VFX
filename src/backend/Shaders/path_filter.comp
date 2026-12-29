@@ -1,0 +1,169 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "Scene3D/radiance.glsl"
+#include "Scene3D/straight.glsl"
+
+// From the sums of the paths to the picture:
+//   FX_START  light without the colours of the surfaces, and how far off it still is
+//   (none)    an a-trous step: neighbours on the same surface that differ by no more
+//             than the noise become one (Schied 2017, SVGF, its spatial half). With more
+//             samples there is less noise, and nothing is left to smooth.
+//   FX_SHOW   the colours again, straight alpha, shadows caught; FX_FLOAT: 32 bit
+layout(local_size_x = 8, local_size_y = 8) in;
+
+struct PixelSum {
+    vec4 color;
+    vec4 albedo;
+    vec4 normal;
+};
+layout(std430, set = 0, binding = 0) readonly buffer Sums { PixelSum sums[]; };
+layout(std430, set = 0, binding = 1) readonly buffer Catchers { vec4 catchers[]; };
+layout(std430, set = 0, binding = 2) readonly buffer From { uvec2 from[]; }; // light, variance
+layout(std430, set = 0, binding = 3) writeonly buffer To { uvec2 to[]; };
+#ifdef FX_FLOAT
+layout(set = 0, binding = 4, rgba32f) uniform writeonly image2D picture;
+#else
+layout(set = 0, binding = 4, rgba16f) uniform writeonly image2D picture;
+#endif
+layout(push_constant) uniform Pass {
+    ivec2 size;
+    int samples;
+    int step_;
+    int plain;    // FX_SHOW: not smoothed
+    int catches;
+} pass_;
+
+float luminance(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+int rowOf(ivec2 p) { return p.y * pass_.size.x + p.x; }
+vec3 albedoAt(int at) { return max(sums[at].albedo.rgb / float(pass_.samples), vec3(0.02)); }
+vec4 lightAt(int at) {
+    uvec2 v = from[at];
+    return vec4(unpackHalf2x16(v.x), unpackHalf2x16(v.y));
+}
+
+struct Guide {
+    vec3 normal;
+    float near;
+    vec2 slope; // of `near` from pixel to pixel
+};
+float nearAt(ivec2 p) { return sums[rowOf(clamp(p, ivec2(0), pass_.size - 1))].normal.w / float(pass_.samples); }
+float slopeOf(float before, float here, float after) {
+    return abs(after - here) < abs(here - before) ? after - here : here - before;
+}
+vec3 unit(vec3 v) {
+    float square = dot(v, v);
+    return square > 0.0 ? v * inversesqrt(square) : v;
+}
+Guide guideAt(ivec2 p) {
+    Guide g;
+    g.normal = unit(sums[rowOf(p)].normal.xyz);
+    g.near = nearAt(p);
+    g.slope = vec2(slopeOf(nearAt(p - ivec2(1, 0)), g.near, nearAt(p + ivec2(1, 0))), slopeOf(nearAt(p - ivec2(0, 1)), g.near, nearAt(p + ivec2(0, 1))));
+    return g;
+}
+// How much the surface at `q` is that of `g`.
+float same(Guide g, ivec2 offset, int q) {
+    vec3 normal = unit(sums[q].normal.xyz);
+    if (dot(g.normal, g.normal) == 0.0 || dot(normal, normal) == 0.0) {
+        return dot(g.normal, g.normal) == dot(normal, normal) ? 1.0 : 0.0;
+    }
+    float near = sums[q].normal.w / float(pass_.samples);
+    float off = abs(near - g.near - dot(g.slope, vec2(offset))) / (0.01 * g.near + 0.5 * dot(abs(g.slope), abs(vec2(offset))) + 1e-9);
+    return pow(max(dot(g.normal, normal), 0.0), 64.0) * exp(-off);
+}
+
+#if defined(FX_START)
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, pass_.size))) {
+        return;
+    }
+    int at = rowOf(p);
+    float count = float(pass_.samples);
+    vec3 albedo = albedoAt(at);
+    vec3 light = sums[at].color.rgb / count / albedo;
+    float shade = luminance(albedo);
+    float bright = luminance(sums[at].color.rgb) / count;
+    float variance = max(sums[at].albedo.w / count - bright * bright, 0.0) / max(count - 1.0, 1.0) / (shade * shade);
+    if (pass_.samples < 8) { // too few to say: what the neighbours differ by
+        Guide g = guideAt(p);
+        vec2 moments = vec2(0.0);
+        float weights = 0.0;
+        for (int y = -3; y <= 3; ++y) {
+            for (int x = -3; x <= 3; ++x) {
+                ivec2 there = p + ivec2(x, y);
+                if (any(lessThan(there, ivec2(0))) || any(greaterThanEqual(there, pass_.size))) {
+                    continue;
+                }
+                int q = rowOf(there);
+                float w = same(g, ivec2(x, y), q);
+                float l = luminance(sums[q].color.rgb / count / albedoAt(q));
+                moments += w * vec2(l, l * l);
+                weights += w;
+            }
+        }
+        moments /= max(weights, 1e-6);
+        variance = max(variance, max(moments.y - moments.x * moments.x, 0.0));
+    }
+    vec4 value = min(vec4(light, variance), vec4(65000.0));
+    to[at] = uvec2(packHalf2x16(value.rg), packHalf2x16(value.ba));
+}
+#elif defined(FX_SHOW)
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, pass_.size))) {
+        return;
+    }
+    int at = rowOf(p);
+    vec4 color = sums[at].color / float(pass_.samples);
+    color.rgb = pass_.plain != 0 ? color.rgb : lightAt(at).rgb * albedoAt(at);
+    if (pass_.catches != 0) {
+        vec4 c = catchers[at]; // light, that which arrives, strength, samples on a catcher
+        float hidden = c.x > 0.0 ? clamp(1.0 - c.y / c.x, 0.0, 1.0) * c.z / float(pass_.samples) : 0.0;
+        color = vec4(color.rgb * (1.0 - hidden), hidden + color.a * (1.0 - hidden));
+    }
+    color = straightOf(color);
+#ifndef FX_FLOAT
+    color = storable(color);
+#endif
+    imageStore(picture, p, color);
+}
+#else
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, pass_.size))) {
+        return;
+    }
+    int at = rowOf(p);
+    vec4 here = lightAt(at);
+    float variance = 0.0; // of a wider place: a single one is as noisy as the light
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            float w = (x == 0 ? 0.5 : 0.25) * (y == 0 ? 0.5 : 0.25);
+            variance += w * lightAt(rowOf(clamp(p + ivec2(x, y), ivec2(0), pass_.size - 1))).a;
+        }
+    }
+    Guide g = guideAt(p);
+    float bright = luminance(here.rgb);
+    float noise = 4.0 * sqrt(variance) + 1e-4 * bright + 1e-6;
+    const float Kernel[3] = float[3](0.375, 0.25, 0.0625);
+    vec4 sum = here * vec4(vec3(Kernel[0] * Kernel[0]), Kernel[0] * Kernel[0] * Kernel[0] * Kernel[0]);
+    float weights = Kernel[0] * Kernel[0];
+    for (int y = -2; y <= 2; ++y) {
+        for (int x = -2; x <= 2; ++x) {
+            ivec2 offset = ivec2(x, y) * pass_.step_;
+            ivec2 there = p + offset;
+            if ((x == 0 && y == 0) || any(lessThan(there, ivec2(0))) || any(greaterThanEqual(there, pass_.size))) {
+                continue;
+            }
+            int q = rowOf(there);
+            vec4 light = lightAt(q);
+            float w = Kernel[abs(x)] * Kernel[abs(y)] * same(g, offset, q) * exp(-abs(luminance(light.rgb) - bright) / noise);
+            sum += light * vec4(vec3(w), w * w);
+            weights += w;
+        }
+    }
+    vec4 value = vec4(sum.rgb / weights, sum.a / (weights * weights));
+    to[at] = uvec2(packHalf2x16(value.rg), packHalf2x16(value.ba));
+}
+#endif

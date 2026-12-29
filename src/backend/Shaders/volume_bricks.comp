@@ -1,0 +1,221 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+
+// Which bricks of a volume are there (RenderCore/Volumes/VolumeBricks.h):
+//
+//   FX_KEEP   those with something in them ask for themselves, and for those the flow
+//             may bring it to
+//   FX_BOX    a box asks for the bricks it touches: a source
+//   FX_FREE   what nobody asked for goes
+//   FX_TAKE   what was asked for and is not there gets a place; the list anew
+//   FX_COUNT  the numbers of workgroups, and whether there was room
+//   FX_CLEAR  the new ones are empty
+//   FX_SEE    marks where there is something to see, after a step
+
+#if defined(FX_KEEP) || defined(FX_CLEAR) || defined(FX_SEE)
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 8) in; // a brick
+#elif defined(FX_COUNT)
+layout(local_size_x = 1) in;
+#else
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in; // bricks
+#endif
+
+#include "Volumes/bricks.glsl"
+
+layout(std430, set = 0, binding = 0) buffer Bricks {
+    BrickHead head;
+    BrickRow rows[];
+} bricks;
+layout(std430, set = 0, binding = 1) buffer Marks { uint marks[]; }; // by brick of the domain
+layout(set = 0, binding = 2, r32f) uniform coherent image3D table;
+layout(set = 0, binding = 3) uniform sampler3D scalarField;
+layout(set = 0, binding = 4) uniform sampler3D velocityField;
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image3D scalarsOut;
+layout(set = 0, binding = 6, rgba16f) uniform writeonly image3D velocityOut;
+layout(set = 0, binding = 7, r32f) uniform writeonly image3D pressureOut;
+
+layout(push_constant) uniform Pass {
+    ivec4 across; // bricks of the domain; places there are
+    ivec4 low;    // of a box, bricks; 1: nothing goes
+    float cells;  // the flow moves something by for each m / s
+    int around;   // cells that are kept round it
+    int flows;    // there is a velocity
+} pass;
+
+int markOf(ivec3 b) { return b.x + pass.across.x * (b.y + pass.across.y * b.z); }
+uvec3 groupsOf(uint count) { return uvec3(min(count, uint(BrickGroups)), (count + uint(BrickGroups) - 1u) / uint(BrickGroups), 1u); }
+uint brickNumber() { return gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x; }
+
+#ifdef FX_KEEP
+const int Farthest = 5; // bricks
+
+shared int low[3];
+shared int high[3];
+shared int back[3];
+shared int ahead[3];
+
+void main() {
+    uint number = brickNumber();
+    ivec3 local = ivec3(gl_LocalInvocationID);
+    if (gl_LocalInvocationIndex == 0u) {
+        for (int a = 0; a < 3; ++a) {
+            low[a] = Brick;
+            high[a] = -1;
+            back[a] = 0;
+            ahead[a] = 0;
+        }
+    }
+    barrier();
+    bool there = number < bricks.head.used;
+    BrickRow row = bricks.rows[there ? number : 0u];
+    if (there) {
+        ivec3 p = atlasOf(int(row.slot), local);
+        if (any(greaterThan(texelFetch(scalarField, p, 0), vec4(0.0)))) {
+            vec3 way = pass.flows != 0 ? texelFetch(velocityField, p, 0).xyz * pass.cells : vec3(0.0);
+            way = clamp(way, vec3(-1000.0), vec3(1000.0));
+            for (int a = 0; a < 3; ++a) {
+                atomicMin(low[a], local[a]);
+                atomicMax(high[a], local[a]);
+                atomicMin(back[a], int(floor(way[a])));
+                atomicMax(ahead[a], int(ceil(way[a])));
+            }
+        }
+    }
+    barrier();
+    if (gl_LocalInvocationIndex != 0u || high[0] < 0) {
+        return;
+    }
+    ivec3 own = unpackedBrick(row.brick);
+    ivec3 first = (own * Brick + ivec3(low[0] + back[0], low[1] + back[1], low[2] + back[2]) - pass.around) >> 3;
+    ivec3 last = (own * Brick + ivec3(high[0] + ahead[0], high[1] + ahead[1], high[2] + ahead[2]) + pass.around) >> 3;
+    first = max(max(first, own - Farthest), ivec3(0));
+    last = min(min(last, own + Farthest), pass.across.xyz - 1);
+    for (int z = first.z; z <= last.z; ++z) {
+        for (int y = first.y; y <= last.y; ++y) {
+            for (int x = first.x; x <= last.x; ++x) {
+                marks[markOf(ivec3(x, y, z))] = 1u;
+            }
+        }
+    }
+}
+#endif
+
+#ifdef FX_BOX
+void main() { // the workgroups cover the box and a little more
+    ivec3 b = pass.low.xyz + ivec3(gl_GlobalInvocationID);
+    if (all(lessThan(b, pass.across.xyz))) {
+        marks[markOf(b)] = 1u;
+    }
+}
+#endif
+
+#ifdef FX_FREE
+void main() {
+    ivec3 b = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(b, pass.across.xyz)) || marks[markOf(b)] != 0u) {
+        return;
+    }
+    float entry = imageLoad(table, b).x;
+    if (entry > 0.0) {
+        bricks.rows[atomicAdd(bricks.head.spares, 1)].spare = uint(entry);
+        imageStore(table, b, vec4(0.0));
+    }
+}
+#endif
+
+#ifdef FX_TAKE
+void main() {
+    ivec3 b = ivec3(gl_GlobalInvocationID);
+    if (any(greaterThanEqual(b, pass.across.xyz))) {
+        return;
+    }
+    float marked = imageLoad(table, b).x;
+    float entry = max(floor(marked), 0.0); // what was to see is another step
+    if (entry != marked) {
+        imageStore(table, b, vec4(entry));
+    }
+    int at = markOf(b);
+    bool asked = marks[at] != 0u;
+    marks[at] = 0u;
+    if (entry <= 0.0 && asked) {
+        uint slot = 0u;
+        int left = atomicAdd(bricks.head.spares, -1);
+        if (left > 0) {
+            slot = bricks.rows[left - 1].spare;
+        } else {
+            uint next = atomicAdd(bricks.head.given, 1u) + 1u;
+            slot = next < uint(pass.across.w) ? next : 0u;
+        }
+        if (slot == 0u) {
+            atomicAdd(bricks.head.lost, 1u);
+            return;
+        }
+        entry = float(slot);
+        imageStore(table, b, vec4(entry));
+        bricks.rows[atomicAdd(bricks.head.newOnes.w, 1u)].fresh = slot;
+    }
+    if (entry > 0.0) {
+        uint n = atomicAdd(bricks.head.used, 1u);
+        bricks.rows[n].brick = packedBrick(b);
+        bricks.rows[n].slot = uint(entry);
+    }
+}
+#endif
+
+#ifdef FX_COUNT
+void main() {
+    bricks.head.spares = max(bricks.head.spares, 0);
+    bricks.head.given = min(bricks.head.given, uint(pass.across.w) - 1u);
+    bricks.head.all = uvec4(groupsOf(bricks.head.used), 0u);
+    bricks.head.newOnes.xyz = groupsOf(bricks.head.newOnes.w);
+}
+#endif
+
+#ifdef FX_CLEAR
+void main() {
+    uint number = brickNumber();
+    if (number >= bricks.head.newOnes.w) {
+        return;
+    }
+    ivec3 p = atlasOf(int(bricks.rows[number].fresh), ivec3(gl_LocalInvocationID));
+    imageStore(scalarsOut, p, vec4(0.0));
+    if (pass.flows != 0) {
+        imageStore(velocityOut, p, vec4(0.0));
+        imageStore(pressureOut, p, vec4(0.0));
+    }
+}
+#endif
+
+#ifdef FX_SEE
+shared int holds;
+
+void main() {
+    uint number = brickNumber();
+    if (gl_LocalInvocationIndex == 0u) {
+        holds = 0;
+    }
+    barrier();
+    if (number < bricks.head.used && any(notEqual(texelFetch(scalarField, atlasOf(int(bricks.rows[number].slot), ivec3(gl_LocalInvocationID)), 0), vec4(0.0)))) {
+        atomicOr(holds, 1);
+    }
+    barrier();
+    if (gl_LocalInvocationIndex != 0u || holds == 0) {
+        return;
+    }
+    ivec3 own = unpackedBrick(bricks.rows[number].brick);
+    for (int a = 0; a < 3; ++a) {
+        atomicMin(bricks.head.low[a], own[a]);
+        atomicMax(bricks.head.high[a], own[a] + 1);
+    }
+    for (int i = 0; i < 27; ++i) { // the cells of one reach half into the next
+        ivec3 b = own + ivec3(i % 3, i / 3 % 3, i / 9) - 1;
+        if (any(lessThan(b, ivec3(0))) || any(greaterThanEqual(b, pass.across.xyz))) {
+            continue;
+        }
+        float entry = imageLoad(table, b).x; // whoever comes first: all write the same
+        if (entry >= 0.0 && fract(entry) == 0.0) {
+            imageStore(table, b, vec4(entry > 0.0 ? entry + 0.5 : -1.0));
+        }
+    }
+}
+#endif
